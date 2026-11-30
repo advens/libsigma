@@ -10,6 +10,11 @@ is called out explicitly.
 
 ## [Unreleased]
 
+## [4.4.1] - 2026-11-30
+
+PATCH: a faster default for the literal prefilter. The C ABI, the SONAME
+(`libsigma.so.4`), the `.sigmac` format, and the contrib wire are unchanged.
+
 ### Changed
 
 - The literal prefilter now runs by default on a bucket whose prefilterable
@@ -324,7 +329,8 @@ First tagged release.
   the contribution codec; ASan/UBSan and TSan gates.
 - Normative on-disk format specification, `src/docs/SIGMAC_FORMAT.md`.
 
-[Unreleased]: https://github.com/advens/libsigma/compare/4.4.0...HEAD
+[Unreleased]: https://github.com/advens/libsigma/compare/4.4.1...HEAD
+[4.4.1]: https://github.com/advens/libsigma/releases/tag/4.4.1
 [4.4.0]: https://github.com/advens/libsigma/releases/tag/4.4.0
 [4.3.0]: https://github.com/advens/libsigma/releases/tag/4.3.0
 [4.2.0]: https://github.com/advens/libsigma/releases/tag/4.2.0
