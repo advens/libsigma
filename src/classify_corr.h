@@ -327,6 +327,20 @@ int corr_engine_set_memory(corr_engine_t* e, size_t max_bytes);
  * pointer may be NULL. */
 void corr_engine_memory_stats(const corr_engine_t* e, uint64_t* bytes, uint64_t* evicted);
 
+/* Move src's group state into dst for every correlation of dst that src
+ * also has with the same state layout: the same id, type, window, base rules
+ * and their order, condition, group-by fields and aliases, value field and
+ * beaconing buckets. Thresholds, titles and levels may differ, so a reload
+ * that only retunes a rule keeps its open windows and its fire suppression.
+ * A correlation that changed, or that src does not have, starts empty.
+ *
+ * Nothing moves unless both engines were built with the same caps. Neither
+ * engine may be in use by another thread during the call. dst may end above
+ * its memory budget; its next events and sweep trim it. src keeps what did
+ * not move and is freed as usual. Returns the number of correlations whose
+ * state moved. */
+size_t corr_engine_adopt(corr_engine_t* dst, corr_engine_t* src);
+
 /* Event times refused or replaced for being non-finite, and clamped for being
  * ahead of or behind the clock. Any pointer may be NULL. */
 void corr_engine_clock_stats(const corr_engine_t* e, uint64_t* nonfinite, uint64_t* ahead, uint64_t* behind);

@@ -10,6 +10,14 @@ is called out explicitly.
 
 ## [Unreleased]
 
+### Added
+
+- `corr_engine_adopt` moves the group state of an engine into a new one
+  for every correlation whose state layout did not change, so reloading
+  the correlation rules keeps open windows and fire suppression. A changed
+  threshold, title or level still moves; a changed window, base rule list,
+  condition or group-by starts empty.
+
 ## [4.3.0] - 2026-11-27
 
 MINOR: additive C ABI. The SONAME, the `.sigmac` format, and the contrib wire
