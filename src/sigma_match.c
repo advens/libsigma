@@ -114,6 +114,9 @@ struct sigma_eval {
     sigma_eval_stats_t st; /* prefilter effectiveness counters */
     uint64_t re_unknown; /* |re evaluations that ended on a PCRE2 error */
     int prefilter_on; /* 1 = use Teddy prefilter (default) */
+    uint8_t* bucket_pf; /* [n_buckets] 1 = the bucket has enough gateable
+                         * predicates for the prefilter to pay off; NULL if
+                         * the db has no buckets */
     /* Fields with several values (sigma_eval_run_values). mfn is set only for
      * the duration of that call; the single-value path never reads the arrays
      * below. A field's first value lives in vptr/vlen as on the single-value
@@ -698,6 +701,33 @@ static inline __attribute__((always_inline)) bool rule_match(
     return rpn_force(e, fn, ctx, r, &stack[0], mv) != TV_FALSE;
 }
 
+/* The prefilter costs about the same per event whatever the bucket: one Teddy
+ * pass over the fields in scope.  What it saves is the verification of the
+ * rules it gates out, which grows with the predicates those rules carry, not
+ * with how many rules there are: a few rules with long User-Agent or keyword
+ * lists cost more to verify than many single-predicate rules.  So the bucket
+ * qualifies on its gateable predicates, those of rules with at least one
+ * witness clause; always-verify rules are verified either way.  Measured on
+ * one web bucket cut down rule by rule, the prefilter breaks even between
+ * 7 and 95 such predicates; the threshold sits above that so a small bucket
+ * never pays for a scan it cannot win back. */
+#define SIGMA_PREFILTER_MIN_PREDS 128u
+
+static uint8_t bucket_worth_prefilter(const sigma_db_t* db, uint32_t b) {
+    if (!db->rule_clauses || !db->buckets || !db->bucket_idx) return 0;
+    const sigma_bucket_t* bk = &db->buckets[b];
+    uint64_t preds = 0;
+    for (uint32_t i = 0; i < bk->idx_count; i++) {
+        uint32_t ri = db->bucket_idx[bk->idx_start + i];
+        if (ri >= db->n_rules || !db->rule_clauses[ri]) continue;
+        const sigma_rule_t* r = &db->rules[ri];
+        if (r->sel_start > db->n_sels || r->sel_count > db->n_sels - r->sel_start) continue;
+        for (uint32_t s = 0; s < r->sel_count; s++) preds += db->sels[r->sel_start + s].pred_count;
+        if (preds >= SIGMA_PREFILTER_MIN_PREDS) return 1;
+    }
+    return 0;
+}
+
 sigma_eval_t* sigma_eval_create(const sigma_db_t* db) {
     if (!db) return NULL;
     sigma_eval_t* e = calloc(1, sizeof(*e));
@@ -738,6 +768,14 @@ sigma_eval_t* sigma_eval_create(const sigma_db_t* db) {
             return NULL;
         }
     }
+    if (db->n_buckets) {
+        e->bucket_pf = calloc(db->n_buckets, sizeof(*e->bucket_pf));
+        if (!e->bucket_pf) {
+            sigma_eval_free(e);
+            return NULL;
+        }
+        for (uint32_t b = 0; b < db->n_buckets; b++) e->bucket_pf[b] = bucket_worth_prefilter(db, b);
+    }
     return e;
 }
 
@@ -753,6 +791,7 @@ void sigma_eval_free(sigma_eval_t* e) {
     free(e->rule_mask);
     free(e->rule_gen);
     free(e->eval_done);
+    free(e->bucket_pf);
     sigma_teddy_scratch_free(&e->tscr);
     if (e->md) pcre2_match_data_free(e->md);
     free(e);
@@ -1024,11 +1063,6 @@ static inline void pf_touch(sigma_eval_t* e, uint32_t ri) {
     }
 }
 
-/* Prefilter is only worth its setup when the selected bucket is large enough
- * that the saved verifies outweigh it.  Below this, the bucket scan is already
- * line-rate; skip the prefilter so small buckets (web/dns/auth) see NO
- * regression. */
-#define SIGMA_PREFILTER_MIN_BUCKET 256u
 #define SIGMA_MAX_ROUTE_BUCKETS 16u
 
 static void mark_postings(void* ctx, uint32_t needle_index);
@@ -1331,7 +1365,7 @@ static inline __attribute__((always_inline)) int eval_run(
             bool big = false;
             for (uint32_t i = 0; i < nsel; i++) {
                 if (sel[i] == db->av_bucket) continue;
-                if (e->prefilter_on == 2 || db->buckets[sel[i]].idx_count >= SIGMA_PREFILTER_MIN_BUCKET) {
+                if (e->prefilter_on == 2 || (e->bucket_pf && e->bucket_pf[sel[i]])) {
                     big = true;
                     break;
                 }
