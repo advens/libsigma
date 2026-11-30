@@ -2,11 +2,12 @@
  * Corpus-scale throughput harness for the Sigma matcher: load a compiled
  * `.sigmac` artifact and a TSV event corpus (the same key=value shape
  * sigma_cli reads), then report per-event cost for the three candidate-
- * narrowing stages the matcher can run:
+ * narrowing stages the matcher can run, and for its default setting:
  *
  *   linear   every rule, no bucket index      (pre-bucketing baseline)
  *   bucket   category bucket + always-verify  (prefilter off)
- *   teddy    the same buckets, literal-prefiltered
+ *   teddy    the same buckets, literal-prefiltered on every bucket
+ *   default  the prefilter on the buckets that qualify for it
  *
  * The prefiltered run is gated against the bucket run: the two must produce
  * the SAME hit multiset for every event, or the prefilter dropped a real
@@ -148,7 +149,7 @@ static long run_pass(sigma_eval_t* e, const corpus_t* c, int mode, uint32_t* sin
             sigma_eval_set_prefilter(e, 0);
             n = sigma_eval_run_linear(e, ev_lookup, (void*)&c->ev[i], hits, MAX_HITS);
         } else {
-            sigma_eval_set_prefilter(e, mode == 1 ? 0 : 2);
+            sigma_eval_set_prefilter(e, mode == 1 ? 0 : mode == 2 ? 2 : 1);
             n = sigma_eval_run(e, ev_lookup, (void*)&c->ev[i], hits, MAX_HITS);
         }
         if (n > MAX_HITS) n = MAX_HITS;
@@ -195,8 +196,17 @@ int main(int argc, char** argv) {
            db.n_rules, db.n_preds, db.n_fields, db.n_buckets, db.n_litndl, db.n_litav);
     for (uint32_t i = 0; i < db.n_buckets; i++) {
         const sigma_str_t* k = &db.bucket_keys[i];
-        printf("  bucket %-22.*s %6u rules\n", k->len ? (int)k->len : 14,
-               k->len ? db.strpool + k->off : "(always-verify)", db.buckets[i].idx_count);
+        unsigned long preds = 0, gated = 0;
+        for (uint32_t j = 0; j < db.buckets[i].idx_count; j++) {
+            uint32_t ri = db.bucket_idx[db.buckets[i].idx_start + j];
+            const sigma_rule_t* r = &db.rules[ri];
+            unsigned long rp = 0;
+            for (uint32_t s = 0; s < r->sel_count; s++) rp += db.sels[r->sel_start + s].pred_count;
+            preds += rp;
+            if (db.rule_clauses && db.rule_clauses[ri]) gated += rp;
+        }
+        printf("  bucket %-22.*s %6u rules %7lu preds %7lu gateable preds\n", k->len ? (int)k->len : 14,
+               k->len ? db.strpool + k->off : "(always-verify)", db.buckets[i].idx_count, preds, gated);
     }
     printf("corpus %s: %zu events, %d iteration(s)\n", argv[2], c.n, iters);
 
@@ -269,13 +279,13 @@ int main(int argc, char** argv) {
     }
 
     printf("\nthroughput:\n");
-    for (int mode = 0; mode <= 2; mode++) {
+    for (int mode = 0; mode <= 3; mode++) {
         run_pass(e, &c, mode, NULL, NULL); /* warm */
         double t0 = now_s();
         long hits = 0;
         for (int it = 0; it < iters; it++) hits = run_pass(e, &c, mode, NULL, NULL);
         double secs = now_s() - t0;
-        report(mode == 0 ? "linear" : mode == 1 ? "bucket" : "teddy", secs, c.n, hits, iters);
+        report(mode == 0 ? "linear" : mode == 1 ? "bucket" : mode == 2 ? "teddy" : "default", secs, c.n, hits, iters);
     }
 
     if (diffs) {

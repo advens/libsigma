@@ -1708,6 +1708,101 @@ static void test_prefilter_fwit(void) {
     }
 }
 
+/* Default prefilter gate: a bucket qualifies on the predicates its gateable
+ * rules carry, not on its rule count.  One web rule with a 130-entry
+ * User-Agent list must be prefiltered with the default setting; a one-
+ * predicate dns rule must not be, and prefilter off must stay off. */
+static void test_prefilter_gate_preds(void) {
+    tb_t* t = calloc(1, sizeof(*t));
+    assert(t);
+    char ua[130][8];
+
+    /* idx 0: user_agent.original|contains [ua000 .. ua129] -> rule 2001. */
+    {
+        uint32_t ps = t->db.n_preds;
+        for (int i = 0; i < 130; i++) {
+            snprintf(ua[i], sizeof(ua[i]), "ua%03d", i);
+            tb_pred_str(t, "user_agent.original", SIGMA_OP_CONTAINS, ua[i], 0, 0);
+        }
+        tb_rule(t, 2001, tb_sel(t, ps), 1, 0, 0, SIGMA_VERDICT_ALERT, 3, 30);
+    }
+    /* idx 1: dns.question.name|contains "evil.example" -> rule 2002. */
+    {
+        uint32_t ps = t->db.n_preds;
+        tb_pred_str(t, "dns.question.name", SIGMA_OP_CONTAINS, "evil.example", 0, 0);
+        tb_rule(t, 2002, tb_sel(t, ps), 1, 0, 0, SIGMA_VERDICT_ALERT, 3, 30);
+    }
+    (void)tb_field(t, "event.category");
+
+    uint32_t web[] = {0}, dns[] = {1};
+    tb_bucket(t, "web", web, 1);
+    tb_bucket(t, "dns", dns, 1);
+    tb_bucket(t, "", NULL, 0);
+    for (int i = 0; i < 130; i++) tb_litndl(t, ua[i], web, 1);
+    tb_litndl(t, "evil.example", dns, 1);
+
+    sigma_db_t db = tb_finish(t);
+    uint8_t* buf = NULL;
+    size_t len = 0;
+    CHECK(sigma_db_serialize(&db, &buf, &len) == SIGMA_OK, "gate: serialize ok");
+    uint8_t* copy = malloc(len);
+    assert(copy);
+    memcpy(copy, buf, len);
+    sigma_db_t d;
+    memset(&d, 0, sizeof(d));
+    CHECK(sigma_db_load_buffer(copy, len, &d) == SIGMA_OK, "gate: load ok");
+    CHECK(d.teddy != NULL, "gate: Teddy matcher built at load");
+
+    sigma_eval_t* ev = sigma_eval_create(&d);
+    assert(ev);
+    sigma_eval_stats_t st;
+
+    /* Default setting: the one-rule web bucket carries 130 gateable predicates. */
+    {
+        kv_t kv[] = {{"event.category", "web"}, {"user_agent.original", "Mozilla/5.0 ua042 probe"}};
+        event_t e = {kv, 2};
+        sigma_eval_reset_stats(ev);
+        CHECK(fires(ev, &e, 2001, NULL), "gate: web rule fires");
+        sigma_eval_get_stats(ev, &st);
+        CHECK(st.prefilter_runs == 1, "gate: one rule, 130 predicates -> prefiltered by default");
+        CHECK(hitset_eq(ev, &e), "gate: pf==linear on the web hit");
+    }
+    {
+        kv_t kv[] = {{"event.category", "web"}, {"user_agent.original", "Mozilla/5.0 plain"}};
+        event_t e = {kv, 2};
+        sigma_eval_reset_stats(ev);
+        CHECK(!fires(ev, &e, 2001, NULL), "gate: no listed User-Agent -> no fire");
+        sigma_eval_get_stats(ev, &st);
+        CHECK(st.prefilter_runs == 1 && st.rules_verified == 0, "gate: web rule gated out, never verified");
+        CHECK(hitset_eq(ev, &e), "gate: pf==linear on the web miss");
+    }
+    /* A one-predicate bucket stays on the plain bucket scan. */
+    {
+        kv_t kv[] = {{"event.category", "dns"}, {"dns.question.name", "a.evil.example.com"}};
+        event_t e = {kv, 2};
+        sigma_eval_reset_stats(ev);
+        CHECK(fires(ev, &e, 2002, NULL), "gate: dns rule fires");
+        sigma_eval_get_stats(ev, &st);
+        CHECK(st.prefilter_runs == 0, "gate: one predicate -> no prefilter");
+    }
+    /* Prefilter off is still off on the qualifying bucket. */
+    {
+        kv_t kv[] = {{"event.category", "web"}, {"user_agent.original", "ua007"}};
+        event_t e = {kv, 2};
+        sigma_eval_set_prefilter(ev, 0);
+        sigma_eval_reset_stats(ev);
+        CHECK(fires(ev, &e, 2001, NULL), "gate: prefilter off, web rule fires");
+        sigma_eval_get_stats(ev, &st);
+        CHECK(st.prefilter_runs == 0, "gate: prefilter off -> no prefilter");
+    }
+
+    sigma_eval_free(ev);
+    sigma_db_free(&d);
+    free(buf);
+    sigma_db_free(&db);
+    free(t);
+}
+
 /* CWE-1333: a |re predicate matches an attacker-controlled field value
  * against a pattern the .sigmac loader validates structurally but not for
  * worst-case backtracking complexity. Without an application-set PCRE2
@@ -2396,6 +2491,7 @@ int main(void) {
     test_prefilter();
     test_prefilter_cnf();
     test_prefilter_fwit();
+    test_prefilter_gate_preds();
     test_re_match_limit_bounded();
     test_re_limit_fails_closed();
 

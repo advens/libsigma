@@ -10,6 +10,16 @@ is called out explicitly.
 
 ## [Unreleased]
 
+### Changed
+
+- The literal prefilter now runs by default on a bucket whose prefilterable
+  rules carry at least 128 predicates, instead of on a bucket of at least
+  256 rules. A bucket of a few rules with long User-Agent or keyword lists
+  used to be verified rule by rule: on 51 web rules over nginx events, the
+  match drops from about 9 us to about 3 us per event, with the same hits.
+  Buckets of short rules keep the plain bucket scan.
+  `sigma_eval_set_prefilter` keeps its meaning.
+
 ## [4.4.0] - 2026-11-30
 
 MINOR: additive C ABI. The SONAME, the `.sigmac` format, and the contrib wire
