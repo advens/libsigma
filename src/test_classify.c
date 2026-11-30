@@ -1558,6 +1558,76 @@ static void test_long_values(void) {
  * group with progress, and leave another rule able to fire. */
 static const uint32_t BASE_2[] = {2};
 
+static void test_engine_adopt(void) {
+    uint64_t ba, b0, bb, bz;
+    corr_rule_t r = mk_event_count(); /* >= 10 in 300 s, by ip + user */
+    corr_engine_t* a = corr_engine_new(&r, 1, corr_caps_default());
+    int fired = 0;
+    for (int i = 0; i < 9; i++) fired += feed(a, "10.0.0.1", "u", BASE_1, 1, 100.0, NULL);
+    corr_engine_memory_stats(a, &ba, NULL);
+
+    /* A reload that only retitles and lowers the threshold keeps the window. */
+    corr_rule_t r2 = mk_event_count();
+    r2.title = "Brute force, retuned";
+    r2.cond_count = 10;
+    corr_engine_t* b = corr_engine_new(&r2, 1, corr_caps_default());
+    corr_engine_memory_stats(b, &b0, NULL);
+    CHECK(corr_engine_adopt(b, a) == 1, "adopt: an unchanged correlation moves");
+    corr_engine_memory_stats(b, &bb, NULL);
+    corr_engine_memory_stats(a, &bz, NULL);
+    CHECK(bb == ba && bz == b0, "adopt: the bytes move with the groups");
+    CHECK(corr_engine_groups_for(a, "brute") == 0 && corr_engine_groups_for(b, "brute") == 1,
+          "adopt: the group leaves the old engine");
+    corr_engine_free(a);
+    fired += feed(b, "10.0.0.1", "u", BASE_1, 1, 101.0, NULL);
+    CHECK(fired == 1, "adopt: the window continues in the new engine");
+    fired = feed(b, "10.0.0.1", "u", BASE_1, 1, 102.0, NULL);
+    CHECK(fired == 0, "adopt: no second fire inside the window");
+
+    /* Fire suppression moves too: a reload does not fire the group again. */
+    corr_engine_t* c = corr_engine_new(&r, 1, corr_caps_default());
+    CHECK(corr_engine_adopt(c, b) == 1, "adopt: moves again");
+    CHECK(feed(c, "10.0.0.1", "u", BASE_1, 1, 103.0, NULL) == 0, "adopt: a fired group stays suppressed");
+
+    /* A changed window starts empty. */
+    corr_rule_t r3 = mk_event_count();
+    r3.timespan_s = 600;
+    corr_engine_t* d = corr_engine_new(&r3, 1, corr_caps_default());
+    CHECK(corr_engine_adopt(d, c) == 0, "adopt: a changed window does not move");
+    CHECK(corr_engine_groups_for(d, "brute") == 0 && corr_engine_groups_for(c, "brute") == 1,
+          "adopt: the old engine keeps what did not move");
+
+    /* Different caps move nothing. */
+    corr_caps_t caps = corr_caps_default();
+    caps.max_groups = 7;
+    corr_engine_t* f = corr_engine_new(&r, 1, caps);
+    CHECK(corr_engine_adopt(f, c) == 0, "adopt: different caps move nothing");
+    CHECK(corr_engine_adopt(NULL, c) == 0 && corr_engine_adopt(c, NULL) == 0 && corr_engine_adopt(c, c) == 0,
+          "adopt: NULL and self are refused");
+
+    /* Two correlations: only the unchanged one moves, the other stays. */
+    corr_rule_t two[2] = {mk_event_count(), mk_event_count()};
+    two[1].id = "brute2";
+    two[1].base_rule_ids = BASE_2;
+    corr_engine_t* g = corr_engine_new(two, 2, corr_caps_default());
+    feed(g, "10.0.0.2", "v", BASE_1, 1, 100.0, NULL);
+    feed(g, "10.0.0.3", "w", BASE_2, 1, 100.0, NULL);
+    corr_rule_t two2[2] = {mk_event_count(), mk_event_count()};
+    two2[1].id = "brute2";
+    two2[1].base_rule_ids = BASE_1; /* watches another rule now */
+    corr_engine_t* h = corr_engine_new(two2, 2, corr_caps_default());
+    CHECK(corr_engine_adopt(h, g) == 1, "adopt: one of two moves");
+    CHECK(corr_engine_groups_for(h, "brute") == 1 && corr_engine_groups_for(h, "brute2") == 0 &&
+              corr_engine_groups_for(g, "brute2") == 1,
+          "adopt: a correlation with other base rules starts empty");
+    corr_engine_free(b);
+    corr_engine_free(c);
+    corr_engine_free(d);
+    corr_engine_free(f);
+    corr_engine_free(g);
+    corr_engine_free(h);
+}
+
 static void test_memory_budget(void) {
     uint64_t b0, b, ev;
     corr_rule_t r = mk_event_count(); /* >= 10 in 300 s, by ip + user */
@@ -1690,6 +1760,7 @@ int main(void) {
     test_ring_growth();
     test_long_values();
     test_memory_budget();
+    test_engine_adopt();
     test_rule_group_fields();
     test_evict_by_progress();
     test_receive_clock();

@@ -1784,6 +1784,94 @@ int corr_engine_set_memory(corr_engine_t* e, size_t max_bytes) {
     return 0;
 }
 
+static int str_eq(const char* a, const char* b) {
+    return a == b || (a != NULL && b != NULL && strcmp(a, b) == 0);
+}
+
+static int rids_eq(const uint32_t* a, size_t na, const uint32_t* b, size_t nb) {
+    return na == nb && (na == 0 || memcmp(a, b, na * sizeof(*a)) == 0);
+}
+
+static int names_eq(const char* const* a, const char* const* b, size_t n) {
+    if (a == NULL || b == NULL) return a == b;
+    for (size_t i = 0; i < n; i++)
+        if (!str_eq(a[i], b[i])) return 0;
+    return 1;
+}
+
+/* The parts of a rule that its stored groups depend on. */
+static int rule_same_state(const corr_rule_t* a, const corr_rule_t* b) {
+    if (!str_eq(a->id, b->id) || a->type != b->type || a->timespan_s != b->timespan_s ||
+        a->beacon_n_buckets != b->beacon_n_buckets || !str_eq(a->value_field, b->value_field))
+        return 0;
+    if (!rids_eq(a->base_rule_ids, a->n_base_rule_ids, b->base_rule_ids, b->n_base_rule_ids) ||
+        !rids_eq(a->ordered_rule_ids, a->n_ordered_rule_ids, b->ordered_rule_ids, b->n_ordered_rule_ids))
+        return 0;
+    if (a->n_group_by != b->n_group_by || !names_eq(a->group_by, b->group_by, a->n_group_by)) return 0;
+    if (a->n_alias_group_by != b->n_alias_group_by) return 0;
+    for (size_t i = 0; i < a->n_alias_group_by; i++)
+        if (!names_eq(a->alias_group_by[i], b->alias_group_by[i], a->n_group_by)) return 0;
+    if (a->n_cond != b->n_cond) return 0;
+    for (size_t i = 0; i < a->n_cond; i++)
+        if (a->cond[i].kind != b->cond[i].kind || a->cond[i].rid_idx != b->cond[i].rid_idx) return 0;
+    return 1;
+}
+
+static int caps_eq(const corr_caps_t* a, const corr_caps_t* b) {
+    return a->max_groups == b->max_groups && a->max_distinct == b->max_distinct &&
+           a->max_events_per_group == b->max_events_per_group && a->sweep_interval_s == b->sweep_interval_s &&
+           a->event_time_ordering == b->event_time_ordering && a->watermark_s == b->watermark_s;
+}
+
+/* Exchange the group maps of d (in de) and s (in se), bytes included. */
+static void cstate_swap_groups(corr_engine_t* de, corr_state_t* d, corr_engine_t* se, corr_state_t* s) {
+    corr_state_t t = *d;
+    d->buckets = s->buckets;
+    d->n_buckets = s->n_buckets;
+    d->count = s->count;
+    d->tier_mask = s->tier_mask;
+    s->buckets = t.buckets;
+    s->n_buckets = t.n_buckets;
+    s->count = t.count;
+    s->tier_mask = t.tier_mask;
+    for (unsigned k = 0; k < CORR_TIERS; k++) {
+        d->lru_head[k] = s->lru_head[k];
+        d->lru_tail[k] = s->lru_tail[k];
+        s->lru_head[k] = t.lru_head[k];
+        s->lru_tail[k] = t.lru_tail[k];
+    }
+    const size_t db = t.bytes, sb = s->bytes;
+    mem_release(de, d, db);
+    mem_release(se, s, sb);
+    mem_charge(de, d, sb);
+    mem_charge(se, s, db);
+}
+
+size_t corr_engine_adopt(corr_engine_t* dst, corr_engine_t* src) {
+    if (dst == NULL || src == NULL || dst == src || !caps_eq(&dst->caps, &src->caps)) return 0;
+    if (dst->n_states == 0 || src->n_states == 0) return 0;
+    uint8_t* taken = calloc(src->n_states, 1);
+    if (taken == NULL) return 0;
+    size_t moved = 0;
+    for (size_t i = 0; i < dst->n_states; i++) {
+        corr_state_t* d = &dst->states[i];
+        for (size_t j = 0; j < src->n_states; j++) {
+            corr_state_t* s = &src->states[j];
+            if (taken[j] || !rule_same_state(d->rule, s->rule)) continue;
+            cstate_swap_groups(dst, d, src, s);
+            taken[j] = 1;
+            moved++;
+            break;
+        }
+    }
+    free(taken);
+    if (moved > 0 && src->sweep_seen) {
+        dst->last_sweep = src->last_sweep;
+        dst->sweep_seen = 1;
+    }
+    return moved;
+}
+
 void corr_engine_memory_stats(const corr_engine_t* e, uint64_t* bytes, uint64_t* evicted) {
     if (bytes) *bytes = e ? (uint64_t)__atomic_load_n(&e->bytes, __ATOMIC_RELAXED) : 0;
     if (evicted) *evicted = e ? __atomic_load_n(&e->groups_evicted_memory, __ATOMIC_RELAXED) : 0;
