@@ -863,7 +863,8 @@ static group_t* cstate_get_or_create(
 
 /* Drop groups whose last_update < horizon (the periodic sweep). */
 static void cstate_drop_expired(corr_engine_t* e, corr_state_t* st, double horizon) {
-    /* Walk every tier; a group's last_update is event time, not recency, so
+    /* Walk every tier; a group's last_update is its newest event time (a
+     * late event does not lower it), not recency, so
      * scan all (bounded by max_groups). Snapshot-free deletion is safe because
      * cstate_remove only touches the node + its neighbours in its own tier. */
     for (unsigned t = 0; t < CORR_TIERS; t++) {
@@ -2040,7 +2041,7 @@ int corr_on_event_apply(corr_engine_t* e,
                 CS_INC(&e->stats, oom_dropped);
                 continue; /* OOM admitting the group */
             }
-            gs->last_update = ts;
+            if (ts > gs->last_update) gs->last_update = ts; /* a late event never ages the group */
 
             /* Base rids of THIS correlation that fired on THIS event. */
             uint32_t hit_buf[CORR_MAX_SEEN_RULES];
@@ -2243,7 +2244,7 @@ int corr_on_contribution(corr_engine_t* e,
         CS_INC(&e->stats, oom_dropped);
         return 0;
     }
-    gs->last_update = ts;
+    if (ts > gs->last_update) gs->last_update = ts; /* a late event never ages the group */
     gs->merge_remote = 1;
 
     /* A partial of n events lands in the ring as n entries at ts. More than

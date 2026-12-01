@@ -10,6 +10,13 @@ is called out explicitly.
 
 ## [Unreleased]
 
+### Fixed
+
+- A late event no longer makes its group look idle. A group's last
+  activity was set to the time of the last event it was given, so one
+  event dated in the past could move it back, and the next sweep dropped
+  the group with every count it held. It now keeps the newest time.
+
 ## [4.4.1] - 2026-11-30
 
 PATCH: a faster default for the literal prefilter. The C ABI, the SONAME
