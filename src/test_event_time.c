@@ -60,6 +60,16 @@ int main(void) {
     CLOSE(a, b, "trimmed ISO");
 
     CHECK(event_time_parse("not-a-date", 10, ref, &a) == 0, "reject garbage");
+    /* A numeric epoch is digits and a fraction, in the civil range. */
+    CHECK(event_time_parse("1000000000e999", 14, ref, &a) == 0, "reject epoch exponent (inf)");
+    CHECK(event_time_parse("1000000000e3", 12, ref, &a) == 0, "reject epoch exponent");
+    CHECK(event_time_parse("0x1000000000", 12, ref, &a) == 0, "reject hex epoch");
+    CHECK(event_time_parse("1723472400000", 13, ref, &a) == 0, "reject millisecond epoch");
+    CHECK(event_time_parse("999999999999999999", 18, ref, &a) == 0, "reject epoch past 2100");
+    CHECK(event_time_parse("4133980800", 10, ref, &a) == 0, "reject 2101-01-01");
+    CHECK(event_time_parse("4133980799.5", 12, ref, &a) == 1, "epoch at the end of 2100");
+    CHECK(event_time_parse("1723472400 tail", 15, ref, &a) == 1 && a == 1723472400.0, "epoch then a space");
+    CHECK(event_time_parse("1723472400.5.5", 14, ref, &a) == 0, "reject two fractions");
     CHECK(event_time_parse("", 0, ref, &a) == 0, "reject empty");
     CHECK(event_time_parse(NULL, 4, ref, &a) == 0, "reject NULL");
 

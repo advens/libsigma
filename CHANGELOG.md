@@ -21,6 +21,14 @@ is called out explicitly.
   `INT64_MIN`, and NaN as 0. Bucketed beaconing does not count an event
   whose bucket index does not fit in 32 bits. Both were undefined casts.
 
+### Changed
+
+- `event_time_parse` takes a numeric epoch only as digits with an
+  optional fraction, before 2101 like the date forms. An exponent, a hex
+  value or infinity was read by `strtod`, and an 18-digit value landed
+  far past 2100. A millisecond epoch was read as seconds and is now
+  refused.
+
 ## [4.4.1] - 2026-11-30
 
 PATCH: a faster default for the literal prefilter. The C ABI, the SONAME
