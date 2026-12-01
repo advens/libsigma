@@ -233,6 +233,25 @@ static void test_event_count(void) {
 /* ===========================================================================
  * value_count (DISTINCT only)
  * ========================================================================= */
+/* A late event does not make its group look idle: the sweep drops a group
+ * on its newest activity, not on the time of the last event it was given. */
+static void test_late_event_keeps_group(void) {
+    corr_rule_t r = mk_event_count();
+    r.cond_count = 9;
+    r.timespan_s = 600;
+    corr_caps_t caps = corr_caps_default();
+    caps.sweep_interval_s = 60.0;
+    corr_engine_t* e = corr_engine_new(&r, 1, caps);
+    int fired = 0;
+    for (int i = 0; i < 5; i++) fired += feed(e, "203.0.113.9", "root", BASE_1, 1, 10000.0 + i, NULL);
+    /* in the window of 10004, but older than the next sweep horizon */
+    fired += feed(e, "203.0.113.9", "root", BASE_1, 1, 9420.0, NULL);
+    /* 10070 sweeps with horizon 9470; the late event has left the window */
+    for (int i = 0; i < 4; i++) fired += feed(e, "203.0.113.9", "root", BASE_1, 1, 10070.0 + i, NULL);
+    CHECK(fired == 1, "late event: the group survives the sweep, 5 + 4 events fire at 9");
+    corr_engine_free(e);
+}
+
 static void test_value_count(void) {
     corr_rule_t r = mk_value_count();
     corr_engine_t* e = corr_engine_new(&r, 1, corr_caps_default());
@@ -1733,6 +1752,7 @@ static void test_ring_growth(void) {
 
 int main(void) {
     test_event_count();
+    test_late_event_keeps_group();
     test_value_count();
     test_value_sum();
     test_value_avg();
