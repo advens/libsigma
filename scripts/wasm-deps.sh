@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright 2026 Advens.
+# SPDX-License-Identifier: Apache-2.0
 # Fetch, verify, and build the wasm32-wasip1 toolchain and dependencies.
 # Usage: wasm-deps.sh <dest>
 #

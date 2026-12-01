@@ -1,4 +1,6 @@
 #!/bin/bash -eu
+# Copyright 2026 Advens.
+# SPDX-License-Identifier: Apache-2.0
 # Draft OSS-Fuzz build. Compile the three libFuzzer targets into $OUT.
 # Expected cwd: the repository root ($SRC/libsigma).
 

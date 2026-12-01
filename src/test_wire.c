@@ -1,6 +1,9 @@
 /* test_wire.c
  * Contrib JSON "v" and rules.corr.json "version" are mandatory. Wrong or
  * missing version is a reject, never a partial load.
+ *
+ * Copyright 2026 Advens.
+ * SPDX-License-Identifier: Apache-2.0
  */
 #include "contrib_wire.h"
 #include "corr_format.h"

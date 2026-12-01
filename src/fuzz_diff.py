@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Advens.
+# SPDX-License-Identifier: Apache-2.0
 """Differential harness: the C matcher vs an external reference Sigma evaluator.
 
 Generates Sigma YAML + events from a seed, compiles the rules, evaluates each

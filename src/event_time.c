@@ -1,4 +1,8 @@
 /* event_time.c — see event_time.h. Hand-rolled, no strptime / locale. */
+/*
+ * Copyright 2026 Advens.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #include "event_time.h"
 

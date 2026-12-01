@@ -5,6 +5,9 @@
  * Usage: test_events <conf.sigmac> <arch.sigmac> <arch.corr.json>
  *   conf.sigmac    output of conformance_emit.py (rules 100..800)
  *   arch.*         src/fuzz_corpus/arch fixture (rule 1, correlation "brute")
+ *
+ * Copyright 2026 Advens.
+ * SPDX-License-Identifier: Apache-2.0
  */
 #define _POSIX_C_SOURCE 200809L
 

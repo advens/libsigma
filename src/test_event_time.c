@@ -1,4 +1,8 @@
 /* test_event_time.c — unit tests for event_time_parse. libc only. */
+/*
+ * Copyright 2026 Advens.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #include "event_time.h"
 

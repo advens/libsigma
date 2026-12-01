@@ -6,6 +6,8 @@
  * No third-party dependency. Unit-tested in test_event_time.c.
  *
  * Copyright 2026 Advens.
+ *
+ * SPDX-License-Identifier: Apache-2.0
  */
 #ifndef EVENT_TIME_H
 #define EVENT_TIME_H

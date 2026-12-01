@@ -7,6 +7,8 @@
  * it already has. This unit does not open sockets.
  *
  * Copyright 2026 Advens.
+ *
+ * SPDX-License-Identifier: Apache-2.0
  */
 #ifndef CONTRIB_WIRE_H
 #define CONTRIB_WIRE_H
