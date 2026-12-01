@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Advens.
+# SPDX-License-Identifier: Apache-2.0
 # Write a small .sigmac used as the libFuzzer seed for fuzz_load / fuzz_match.
 # Standard library only. Same rules as conformance_emit.py plus a litidx +
 # category bucket so the Teddy prefilter is exercised in the artifact.

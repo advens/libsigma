@@ -1,5 +1,9 @@
 /* contrib_wire.c: JSON codec for a cross-instance correlation contribution.
  * See contrib_wire.h. */
+/*
+ * Copyright 2026 Advens.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #include "contrib_wire.h"
 

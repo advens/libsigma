@@ -1,3 +1,5 @@
+# Copyright 2026 Advens.
+# SPDX-License-Identifier: Apache-2.0
 """Byte-exact serializer for the libsigma `.sigmac` artifact.
 
 Mirrors src/sigma_format.h and src/docs/SIGMAC_FORMAT.md. The struct packs
