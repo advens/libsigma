@@ -28,6 +28,11 @@ is called out explicitly.
   value or infinity was read by `strtod`, and an 18-digit value landed
   far past 2100. A millisecond epoch was read as seconds and is now
   refused.
+- `|cidr` reads an IP value as logs write it: an IPv4-mapped IPv6 address
+  (`::ffff:10.1.2.3`) matches the IPv4 network, and a port
+  (`10.1.2.3:443`, `[2001:db8::1]:443`), brackets or an IPv6 zone id
+  (`fe80::1%eth0`) no longer keep a value from matching. A plain IPv4
+  value matches an IPv6 network only inside `::ffff:0:0/96`.
 
 ## [4.4.1] - 2026-11-30
 

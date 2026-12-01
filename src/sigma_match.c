@@ -268,23 +268,58 @@ static bool prefix_match(const uint8_t* addr, const uint8_t* net, uint8_t prefix
     return true;
 }
 
-/* Parse an IP field value and test membership in a pre-parsed CIDR. */
-static bool ip_in_cidr(const char* val, size_t vlen, const sigma_cidr_t* c) {
-    char buf[INET6_ADDRSTRLEN];
-    if (vlen == 0 || vlen >= sizeof(buf)) return false;
+/* Parse an IP field value as logs write it: a v4 or v6 address, a v6 one in
+ * brackets, either with a port ("10.1.2.3:443", "[2001:db8::1]:443"), a v6
+ * one with a zone id ("fe80::1%eth0"). Writes 16 bytes: a v4 address as
+ * ::ffff:a.b.c.d, so a mapped v6 value and its v4 form are one address.
+ * Returns 4 or 6 (the written form's family), 0 when it is not an address. */
+static int parse_ip_value(const char* val, size_t vlen, uint8_t out[16]) {
+    char buf[64];
+    if (vlen == 0 || vlen >= sizeof(buf)) return 0;
     memcpy(buf, val, vlen);
     buf[vlen] = '\0';
+    char* p = buf;
+    if (*p == '[') {
+        char* close = strchr(p, ']');
+        if (close == NULL) return 0;
+        if (close[1] != '\0' && close[1] != ':') return 0;
+        *close = '\0';
+        p++;
+    }
+    struct in_addr a4;
+    char* colon = strchr(p, ':');
+    if (colon != NULL && strchr(colon + 1, ':') == NULL) *colon = '\0'; /* v4:port */
+    if (inet_pton(AF_INET, p, &a4) == 1) {
+        memset(out, 0, 10);
+        out[10] = 0xFF;
+        out[11] = 0xFF;
+        memcpy(out + 10 + 2, &a4, 4);
+        return 4;
+    }
+    if (colon != NULL && *colon == '\0') return 0; /* one colon, not a v4 */
+    char* zone = strchr(p, '%');
+    if (zone != NULL) *zone = '\0';
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, p, &a6) != 1) return 0;
+    memcpy(out, &a6, 16);
+    return 6;
+}
 
+static const uint8_t V4_MAPPED_PREFIX[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+
+/* Test membership in a pre-parsed CIDR. A v4 network matches a v4 value and
+ * its ::ffff: mapped v6 form. A v6 network matches a v6 value, and a v4 value
+ * only when the network lies inside ::ffff:0:0/96: ::/0 is not every v4. */
+static bool ip_in_cidr(const char* val, size_t vlen, const sigma_cidr_t* c) {
+    uint8_t addr[16];
+    const int fam = parse_ip_value(val, vlen, addr);
+    if (fam == 0) return false;
     if (c->family == 4) {
-        struct in_addr a;
-        if (inet_pton(AF_INET, buf, &a) != 1) return false;
-        uint8_t addr[4];
-        memcpy(addr, &a, 4);
-        return prefix_match(addr, c->net, c->prefix, 4);
+        if (memcmp(addr, V4_MAPPED_PREFIX, 12) != 0) return false;
+        return prefix_match(addr + 12, c->net, c->prefix, 4);
     } else if (c->family == 6) {
-        struct in6_addr a;
-        if (inet_pton(AF_INET6, buf, &a) != 1) return false;
-        return prefix_match((const uint8_t*)&a, c->net, c->prefix, 16);
+        if (fam == 4 && (c->prefix < 96 || memcmp(c->net, V4_MAPPED_PREFIX, 12) != 0)) return false;
+        return prefix_match(addr, c->net, c->prefix, 16);
     }
     return false;
 }
