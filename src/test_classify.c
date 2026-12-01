@@ -761,6 +761,38 @@ static void test_value_sum(void) {
     corr_engine_free(e);
 }
 
+static corr_rule_t mk_beaconing_bucketed(void);
+
+/* An aggregate past the int64 range saturates the observed field; a bucket
+ * index past uint32 is not counted. Both were undefined casts (UBSan). */
+static void test_conversions_saturate(void) {
+    corr_rule_t r = mk_value_sum();
+    corr_engine_t* e = corr_engine_new(&r, 1, corr_caps_default());
+    corr_fire_t f;
+    memset(&f, 0, sizeof(f));
+    int nf = feed_num(e, "10.0.0.1", "destination.bytes", "1e300", 100.0, &f);
+    CHECK(nf == 1, "conversions: a huge sum fires");
+    CHECK(f.observed == INT64_MAX, "conversions: observed saturates at INT64_MAX");
+    corr_engine_free(e);
+
+    r = mk_value_sum();
+    r.cond_op = CORR_OP_LTE;
+    r.cond_count = 0;
+    e = corr_engine_new(&r, 1, corr_caps_default());
+    memset(&f, 0, sizeof(f));
+    nf = feed_num(e, "10.0.0.1", "destination.bytes", "-1e300", 100.0, &f);
+    CHECK(nf == 1, "conversions: a huge negative sum fires");
+    CHECK(f.observed == INT64_MIN, "conversions: observed saturates at INT64_MIN");
+    corr_engine_free(e);
+
+    r = mk_beaconing_bucketed();
+    e = corr_engine_new(&r, 1, corr_caps_default());
+    int fired = 0;
+    for (int i = 0; i < 8; i++) fired += feed(e, "10.0.0.9", NULL, BASE_1, 1, 1e14 + 3600.0 * i, NULL);
+    CHECK(fired == 0, "conversions: a bucket index past uint32 is not counted");
+    corr_engine_free(e);
+}
+
 static void test_value_avg(void) {
     corr_rule_t r = mk_value_avg();
     corr_engine_t* e = corr_engine_new(&r, 1, corr_caps_default());
@@ -1755,6 +1787,7 @@ int main(void) {
     test_late_event_keeps_group();
     test_value_count();
     test_value_sum();
+    test_conversions_saturate();
     test_value_avg();
     test_value_percentile();
     test_value_median();
