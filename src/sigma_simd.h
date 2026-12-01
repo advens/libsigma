@@ -2,7 +2,8 @@
  * Hardware-accelerated primitives for the Sigma matcher, with a portable scalar fallback.
  * Self-contained (no external dependencies):
  *   - sigma_crc32c()   : CRC32C (Castagnoli), SSE4.2 / ARMv8 CRC / scalar.
- *   - sigma_memmem_ci(): case-insensitive substring, SSE2/SSE4.2 / NEON / scalar.
+ *   - sigma_memmem_ci(): case-insensitive substring, SSE2/SSE4.2 / NEON / scalar,
+ *     linear in the worst case (two-way past a verify budget).
  *
  * The x86-64 path is wrapped in `#pragma GCC target("sse4.2")` (the standard
  * gcc pattern) so the intrinsics compile even when the global
@@ -61,6 +62,152 @@ static inline const char* sigma__memmem_ci_scalar(const char* hay, size_t hlen, 
         size_t j = 1;
         while (j < nlen && sigma__lc(hay[i + j]) == sigma__lc(ndl[j])) j++;
         if (j == nlen) return hay + i;
+    }
+    return NULL;
+}
+
+/* Two-way string matching (Crochemore and Perrin): the leftmost match in
+ * O(hlen + nlen) time and O(1) space, whatever the bytes. ci folds ASCII
+ * case on both sides, like sigma__lc.
+ *
+ * The first-byte scans verify each candidate in full, which is
+ * O(hlen * nlen) on a field of repeated bytes. They count the bytes they
+ * verify and, past sigma__verify_budget(hlen), finish the search here. A
+ * normal field never reaches the budget and keeps the SIMD scan. */
+static inline size_t sigma__verify_budget(size_t hlen) {
+    return 2u * hlen + 256u;
+}
+
+static inline unsigned char sigma__tw_canon(char c, int ci) {
+    return (unsigned char)(ci ? sigma__lc(c) : c);
+}
+
+/* Critical factorization: the needle splits at the returned index, and
+ * *period is the period of its right half. Both maximal suffixes (for the
+ * two byte orders) are computed; the later one is critical. */
+static inline size_t sigma__tw_factor(const char* x, size_t m, int ci, size_t* period) {
+    size_t ms, ms_rev, j, k, p, p_fwd;
+    if (m < 3) {
+        *period = 1;
+        return m - 1;
+    }
+    ms = SIZE_MAX;
+    j = 0;
+    k = p = 1;
+    while (j + k < m) {
+        const unsigned char a = sigma__tw_canon(x[j + k], ci);
+        const unsigned char b = sigma__tw_canon(x[ms + k], ci);
+        if (a < b) {
+            j += k;
+            k = 1;
+            p = j - ms;
+        } else if (a == b) {
+            if (k != p) {
+                k++;
+            } else {
+                j += p;
+                k = 1;
+            }
+        } else {
+            ms = j++;
+            k = p = 1;
+        }
+    }
+    p_fwd = p;
+    ms_rev = SIZE_MAX;
+    j = 0;
+    k = p = 1;
+    while (j + k < m) {
+        const unsigned char a = sigma__tw_canon(x[j + k], ci);
+        const unsigned char b = sigma__tw_canon(x[ms_rev + k], ci);
+        if (b < a) {
+            j += k;
+            k = 1;
+            p = j - ms_rev;
+        } else if (a == b) {
+            if (k != p) {
+                k++;
+            } else {
+                j += p;
+                k = 1;
+            }
+        } else {
+            ms_rev = j++;
+            k = p = 1;
+        }
+    }
+    if (ms_rev + 1 < ms + 1) {
+        *period = p_fwd;
+        return ms + 1;
+    }
+    *period = p;
+    return ms_rev + 1;
+}
+
+static inline const char* sigma__twoway(const char* y, size_t n, const char* x, size_t m, int ci) {
+    if (m == 0) return y;
+    if (m > n) return NULL;
+    size_t period;
+    const size_t suffix = sigma__tw_factor(x, m, ci, &period);
+    size_t i, j = 0;
+    int periodic = 1;
+    for (i = 0; i < suffix; i++) {
+        if (sigma__tw_canon(x[i], ci) != sigma__tw_canon(x[i + period], ci)) {
+            periodic = 0;
+            break;
+        }
+    }
+    if (periodic) {
+        /* The needle is periodic: remember how much of the last window
+         * already matched, so no byte is compared twice. */
+        size_t memory = 0;
+        while (j <= n - m) {
+            i = suffix > memory ? suffix : memory;
+            while (i < m && sigma__tw_canon(x[i], ci) == sigma__tw_canon(y[i + j], ci)) i++;
+            if (i >= m) {
+                i = suffix - 1;
+                while (memory < i + 1 && sigma__tw_canon(x[i], ci) == sigma__tw_canon(y[i + j], ci)) i--;
+                if (i + 1 < memory + 1) return y + j;
+                j += period;
+                memory = m - period;
+            } else {
+                j += i - suffix + 1;
+                memory = 0;
+            }
+        }
+    } else {
+        period = (suffix > m - suffix ? suffix : m - suffix) + 1;
+        while (j <= n - m) {
+            i = suffix;
+            while (i < m && sigma__tw_canon(x[i], ci) == sigma__tw_canon(y[i + j], ci)) i++;
+            if (i >= m) {
+                i = suffix - 1;
+                while (i != SIZE_MAX && sigma__tw_canon(x[i], ci) == sigma__tw_canon(y[i + j], ci)) i--;
+                if (i == SIZE_MAX) return y + j;
+                j += period;
+            } else {
+                j += i - suffix + 1;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* The scalar scan with the verify budget: the portable sigma_memmem_ci, and
+ * the SIMD tail. */
+static inline const char* sigma__memmem_ci_bounded(const char* hay, size_t hlen, const char* ndl, size_t nlen) {
+    if (nlen == 0) return hay;
+    if (nlen > hlen) return NULL;
+    const size_t last = hlen - nlen, budget = sigma__verify_budget(hlen);
+    const char n0 = sigma__lc(ndl[0]), nz = sigma__lc(ndl[nlen - 1]);
+    size_t work = 0;
+    for (size_t i = 0; i <= last; i++) {
+        if (sigma__lc(hay[i]) != n0 || sigma__lc(hay[i + nlen - 1]) != nz) continue;
+        size_t j = 1;
+        while (j < nlen && sigma__lc(hay[i + j]) == sigma__lc(ndl[j])) j++;
+        if (j == nlen) return hay + i;
+        work += j;
+        if (work > budget) return sigma__twoway(hay + i + 1, hlen - i - 1, ndl, nlen, 1);
     }
     return NULL;
 }
@@ -125,10 +272,11 @@ static inline const char* sigma_memmem_ci(const char* hay, size_t hlen, const ch
     if (nlen > hlen) return NULL;
     const char n0l = sigma__lc(ndl[0]);
     const char n0u = (n0l >= 'a' && n0l <= 'z') ? (char)(n0l - 32) : n0l;
+    const char nzl = sigma__lc(ndl[nlen - 1]);
     const __m128i vlo = _mm_set1_epi8(n0l);
     const __m128i vup = _mm_set1_epi8(n0u);
-    const size_t last = hlen - nlen;
-    size_t i = 0;
+    const size_t last = hlen - nlen, budget = sigma__verify_budget(hlen);
+    size_t i = 0, work = 0;
     for (; i + 16 <= hlen; i += 16) {
         /* unaligned load, cast via void* to silence -Wcast-align */
         __m128i blk = _mm_loadu_si128((const __m128i*)(const void*)(hay + i));
@@ -138,13 +286,16 @@ static inline const char* sigma_memmem_ci(const char* hay, size_t hlen, const ch
             int b = __builtin_ctz(mask);
             size_t pos = i + (size_t)b;
             if (pos > last) return NULL;
+            mask &= mask - 1;
+            if (sigma__lc(hay[pos + nlen - 1]) != nzl) continue;
             size_t j = 1;
             while (j < nlen && sigma__lc(hay[pos + j]) == sigma__lc(ndl[j])) j++;
             if (j == nlen) return hay + pos;
-            mask &= mask - 1;
+            work += j;
+            if (work > budget) return sigma__twoway(hay + pos + 1, hlen - pos - 1, ndl, nlen, 1);
         }
     }
-    if (i <= last) return sigma__memmem_ci_scalar(hay + i, hlen - i, ndl, nlen);
+    if (i <= last) return sigma__memmem_ci_bounded(hay + i, hlen - i, ndl, nlen);
     return NULL;
 }
 
@@ -195,10 +346,11 @@ static inline const char* sigma_memmem_ci(const char* hay, size_t hlen, const ch
     if (nlen > hlen) return NULL;
     const char n0l = sigma__lc(ndl[0]);
     const char n0u = (n0l >= 'a' && n0l <= 'z') ? (char)(n0l - 32) : n0l;
+    const char nzl = sigma__lc(ndl[nlen - 1]);
     const uint8x16_t vlo = vdupq_n_u8((uint8_t)n0l);
     const uint8x16_t vup = vdupq_n_u8((uint8_t)n0u);
-    const size_t last = hlen - nlen;
-    size_t i = 0;
+    const size_t last = hlen - nlen, budget = sigma__verify_budget(hlen);
+    size_t i = 0, work = 0;
     for (; i + 16 <= hlen; i += 16) {
         uint8x16_t blk = vld1q_u8((const uint8_t*)(hay + i));
         uint8x16_t m = vorrq_u8(vceqq_u8(blk, vlo), vceqq_u8(blk, vup));
@@ -206,13 +358,15 @@ static inline const char* sigma_memmem_ci(const char* hay, size_t hlen, const ch
         for (int b = 0; b < 16; b++) {
             size_t pos = i + (size_t)b;
             if (pos > last) return NULL;
-            if (sigma__lc(hay[pos]) != n0l) continue;
+            if (sigma__lc(hay[pos]) != n0l || sigma__lc(hay[pos + nlen - 1]) != nzl) continue;
             size_t j = 1;
             while (j < nlen && sigma__lc(hay[pos + j]) == sigma__lc(ndl[j])) j++;
             if (j == nlen) return hay + pos;
+            work += j;
+            if (work > budget) return sigma__twoway(hay + pos + 1, hlen - pos - 1, ndl, nlen, 1);
         }
     }
-    if (i <= last) return sigma__memmem_ci_scalar(hay + i, hlen - i, ndl, nlen);
+    if (i <= last) return sigma__memmem_ci_bounded(hay + i, hlen - i, ndl, nlen);
     return NULL;
 }
 
@@ -226,7 +380,7 @@ static inline uint32_t sigma_crc32c(uint32_t crc, const void* data, size_t len) 
 }
 
 static inline const char* sigma_memmem_ci(const char* hay, size_t hlen, const char* ndl, size_t nlen) {
-    return sigma__memmem_ci_scalar(hay, hlen, ndl, nlen);
+    return sigma__memmem_ci_bounded(hay, hlen, ndl, nlen);
 }
 
 #endif

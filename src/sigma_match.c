@@ -192,19 +192,22 @@ static bool sg_eq(const char* a, size_t alen, const char* b, size_t blen, bool c
     return true;
 }
 
-/* substring search; case-insensitive when !cs.  needle non-empty. */
+/* substring search; case-insensitive when !cs.  A candidate needs its first
+ * and last bytes; past the verify budget the two-way search finishes, so a
+ * field of repeated bytes costs O(hlen + nlen), not O(hlen * nlen). */
 static bool sg_contains(const char* hay, size_t hlen, const char* ndl, size_t nlen, bool cs) {
     if (nlen == 0) return true;
     if (nlen > hlen) return false;
-    const size_t last = hlen - nlen;
+    if (!cs) return sigma_memmem_ci(hay, hlen, ndl, nlen) != NULL;
+    const size_t last = hlen - nlen, budget = sigma__verify_budget(hlen);
+    size_t work = 0;
     for (size_t i = 0; i <= last; i++) {
-        size_t j = 0;
-        if (cs) {
-            while (j < nlen && hay[i + j] == ndl[j]) j++;
-        } else {
-            while (j < nlen && sg_lower(hay[i + j]) == sg_lower(ndl[j])) j++;
-        }
+        if (hay[i] != ndl[0] || hay[i + nlen - 1] != ndl[nlen - 1]) continue;
+        size_t j = 1;
+        while (j < nlen && hay[i + j] == ndl[j]) j++;
         if (j == nlen) return true;
+        work += j;
+        if (work > budget) return sigma__twoway(hay + i + 1, hlen - i - 1, ndl, nlen, 0) != NULL;
     }
     return false;
 }

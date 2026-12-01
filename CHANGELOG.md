@@ -33,6 +33,13 @@ is called out explicitly.
   (`10.1.2.3:443`, `[2001:db8::1]:443`), brackets or an IPv6 zone id
   (`fe80::1%eth0`) no longer keep a value from matching. A plain IPv4
   value matches an IPv6 network only inside `::ffff:0:0/96`.
+- `|contains` is linear in the field length whatever the bytes. The scan
+  verified every position that starts like the needle, so a field of
+  repeated bytes cost its length times the needle length (about 1 ms for
+  a 41-byte needle on 64 KiB). Past a verify budget of twice the field
+  length, a two-way search finishes the field (about 0.2 ms on the same
+  input). A field that does not reach the budget keeps the SIMD scan and
+  its speed.
 
 ## [4.4.1] - 2026-11-30
 
