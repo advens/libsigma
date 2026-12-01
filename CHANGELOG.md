@@ -16,6 +16,10 @@ is called out explicitly.
   activity was set to the time of the last event it was given, so one
   event dated in the past could move it back, and the next sweep dropped
   the group with every count it held. It now keeps the newest time.
+- A value_sum, value_avg, percentile or median fire whose aggregate is
+  outside the int64 range reports `observed` saturated at `INT64_MAX` or
+  `INT64_MIN`, and NaN as 0. Bucketed beaconing does not count an event
+  whose bucket index does not fit in 32 bits. Both were undefined casts.
 
 ## [4.4.1] - 2026-11-30
 

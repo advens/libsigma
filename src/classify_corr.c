@@ -161,6 +161,15 @@ typedef struct {
     uint64_t len; /* bytes absorbed */
 } sip_t;
 
+/* The observed field is an int64: an aggregate outside its range saturates,
+ * and NaN reads 0. A plain cast of an out-of-range double is undefined. */
+static int64_t observed_i64(double v) {
+    if (v != v) return 0;
+    if (v >= 9223372036854775808.0) return INT64_MAX;
+    if (v < -9223372036854775808.0) return INT64_MIN;
+    return (int64_t)v;
+}
+
 #define SIP_ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
 #define SIP_ROUND(s)                     \
     do {                                 \
@@ -1461,7 +1470,11 @@ static int eval_beaconing_bucketed(const corr_rule_t* r, group_t* g, double now,
     }
     double bucket_secs = (double)r->timespan_s / (double)nb;
     if (bucket_secs <= 0.0 || now < 0.0) return 0; /* rule_valid guards; defensive */
-    uint32_t now_e = (uint32_t)(now / bucket_secs);
+    /* A bucket index past uint32 (an event time some 136 years past the epoch
+     * per second of bucket) has no slot: the event is not counted. */
+    const double now_q = now / bucket_secs;
+    if (!(now_q < 4294967295.0)) return 0;
+    uint32_t now_e = (uint32_t)now_q;
 
     /* bump this event's bucket (reclaim the slot if it held an older epoch) */
     uint32_t slot = now_e % nb;
@@ -2136,7 +2149,7 @@ int corr_on_event_apply(corr_engine_t* e,
                 observed_vfield = r->value_field;
             } else if (r->type == CORR_VALUE_SUM || r->type == CORR_VALUE_AVG || r->type == CORR_VALUE_PERCENTILE ||
                        r->type == CORR_VALUE_MEDIAN) {
-                observed_val = (int64_t)vagg; /* aggregate, truncated for the int64 observed field */
+                observed_val = observed_i64(vagg); /* aggregate, truncated for the int64 observed field */
                 observed_vfield = r->value_field;
             } else if (r->type == CORR_EVENT_COUNT) {
                 observed_val = (int64_t)gs->ev_len;
@@ -2303,7 +2316,7 @@ int corr_on_contribution(corr_engine_t* e,
         observed_val = (int64_t)gs->distinct.count;
         observed_vfield = r->value_field;
     } else if (r->type == CORR_VALUE_SUM || r->type == CORR_VALUE_AVG) {
-        observed_val = (int64_t)vagg;
+        observed_val = observed_i64(vagg);
         observed_vfield = r->value_field;
     } else if (r->type == CORR_EVENT_COUNT) {
         observed_val = (int64_t)gs->ev_len;
