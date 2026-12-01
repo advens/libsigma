@@ -1047,6 +1047,84 @@ static void test_value_percentile(void) {
     corr_engine_free(e);
 }
 
+/* The aggregations keep their answers with an O(1) running sum, a selection
+ * instead of a sort, and distinct values kept in last-seen order. */
+static void test_aggregation_state(void) {
+    char num[32];
+    corr_fire_t f;
+    /* P80 of a shuffled 1..200 is 160: nearest rank ceil(0.8 * 200) = 160. */
+    {
+        corr_rule_t r = mk_value_percentile();
+        r.cond_count = 160;
+        r.timespan_s = 3600;
+        corr_engine_t* e = corr_engine_new(&r, 1, corr_caps_default());
+        int fired = 0;
+        memset(&f, 0, sizeof(f));
+        for (int i = 0; i < 200; i++) {
+            snprintf(num, sizeof(num), "%d", 1 + (i * 37) % 200);
+            corr_fire_t g;
+            if (feed_num(e, "10.0.0.1", "destination.bytes", num, 100.0 + i, &g) > 0 && !fired) {
+                fired = i + 1;
+                f = g;
+            }
+        }
+        CHECK(fired > 0 && f.observed >= 160, "aggregation: P80 fires at 160 on a shuffled set");
+        corr_engine_free(e);
+    }
+    /* A sum across ring overwrites: with an 8-slot ring the sum is the last 8. */
+    {
+        corr_rule_t r = mk_value_sum();
+        r.cond_count = 8 * 1000 + 28; /* 1000+..+1007 */
+        r.timespan_s = 3600;
+        corr_caps_t caps = corr_caps_default();
+        caps.max_events_per_group = 8;
+        corr_engine_t* e = corr_engine_new(&r, 1, caps);
+        int nf = 0;
+        memset(&f, 0, sizeof(f));
+        for (int i = 0; i < 1008; i++) {
+            snprintf(num, sizeof(num), "%d", i);
+            nf = feed_num(e, "10.0.0.1", "destination.bytes", num, 100.0 + i * 0.5, &f);
+            if (nf > 0) break;
+        }
+        CHECK(nf == 1 && f.observed == 8028, "aggregation: sum over an overwritten ring is the last 8 values");
+        corr_engine_free(e);
+    }
+    /* Window slide: values leave the running sum as they leave the window. */
+    {
+        corr_rule_t r = mk_value_sum();
+        r.cond_count = 31;
+        r.timespan_s = 10;
+        corr_engine_t* e = corr_engine_new(&r, 1, corr_caps_default());
+        CHECK(feed_num(e, "10.0.0.1", "destination.bytes", "30", 100.0, NULL) == 0, "aggregation: 30");
+        CHECK(feed_num(e, "10.0.0.1", "destination.bytes", "0.5", 120.0, NULL) == 0,
+              "aggregation: 30 left the window, the sum is 0.5");
+        memset(&f, 0, sizeof(f));
+        CHECK(feed_num(e, "10.0.0.1", "destination.bytes", "30.5", 121.0, &f) == 1 && f.observed == 31,
+              "aggregation: 0.5 + 30.5 fires at 31");
+        corr_engine_free(e);
+    }
+    /* Distinct values: a late sighting does not shorten a value's life, and
+     * expiry drops exactly the values seen before the window. */
+    {
+        corr_rule_t r = mk_value_count();
+        r.cond_count = 3;
+        r.timespan_s = 100;
+        corr_caps_t caps = corr_caps_default();
+        caps.sweep_interval_s = 1e9; /* the group sweep is not under test here */
+        corr_engine_t* e = corr_engine_new(&r, 1, caps);
+        CHECK(feed(e, "10.0.0.1", "alice", BASE_1, 1, 1000.0, NULL) == 0, "distinct: alice at 1000");
+        CHECK(feed(e, "10.0.0.1", "bob", BASE_1, 1, 1050.0, NULL) == 0, "distinct: bob at 1050");
+        CHECK(feed(e, "10.0.0.1", "alice", BASE_1, 1, 1080.0, NULL) == 0, "distinct: alice again at 1080");
+        CHECK(feed(e, "10.0.0.1", "alice", BASE_1, 1, 1020.0, NULL) == 0, "distinct: a late alice at 1020");
+        /* At 1170 the window starts at 1070: bob (1050) left, alice (1080) stays. */
+        CHECK(feed(e, "10.0.0.1", "carol", BASE_1, 1, 1170.0, NULL) == 0, "distinct: alice and carol, 2 < 3");
+        memset(&f, 0, sizeof(f));
+        CHECK(feed(e, "10.0.0.1", "dave", BASE_1, 1, 1175.0, &f) == 1 && f.observed == 3,
+              "distinct: alice, carol, dave fire at 3");
+        corr_engine_free(e);
+    }
+}
+
 static corr_rule_t mk_value_median(void) {
     corr_rule_t r = mk_value_percentile();
     r.id = "median";
@@ -1790,6 +1868,7 @@ int main(void) {
     test_conversions_saturate();
     test_value_avg();
     test_value_percentile();
+    test_aggregation_state();
     test_value_median();
     test_contrib_merge_count();
     test_contrib_ages();
