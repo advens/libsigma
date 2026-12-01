@@ -324,7 +324,7 @@ typedef struct {
     uint32_t n_buckets;
     uint32_t count;
     size_t bytes; /* entries and their stored values */
-    dval_t *lru_head, *lru_tail; /* head = LRU (oldest), tail = MRU */
+    dval_t *lru_head, *lru_tail; /* last-seen order: head = oldest ts, tail = newest */
 } dset_t;
 
 /* ============================================================================
@@ -366,6 +366,11 @@ struct group {
      * (same head/len/cap indexing, so ev_prune / overwrite move it in lockstep).
      * Lazily allocated on the first sum/avg push, so only those groups pay. */
     double* ev_val;
+    /* Running sum of ev_val, compensated (Neumaier): ev_sum + ev_sum_c. Pushes,
+     * overwrites and prunes update it; past a few ring lengths of updates the
+     * next read recounts it exactly, so rounding does not drift. */
+    double ev_sum, ev_sum_c;
+    uint32_t ev_sum_ops;
 
     /* value_count distinct set. */
     dset_t distinct;
@@ -511,14 +516,22 @@ static void dset_unlink_lru(dset_t* d, dval_t* e) {
     e->lru_prev = e->lru_next = NULL;
 }
 
-static void dset_push_mru(dset_t* d, dval_t* e) {
-    e->lru_prev = d->lru_tail;
-    e->lru_next = NULL;
-    if (d->lru_tail)
-        d->lru_tail->lru_next = e;
+/* Insert e in last-seen order: the list runs from the oldest ts (head) to the
+ * newest (tail). Event times arrive almost in order, so the walk from the
+ * tail is short. */
+static void dset_insert_by_ts(dset_t* d, dval_t* e) {
+    dval_t* at = d->lru_tail;
+    while (at != NULL && at->ts > e->ts) at = at->lru_prev;
+    e->lru_prev = at;
+    e->lru_next = at ? at->lru_next : d->lru_head;
+    if (e->lru_next)
+        e->lru_next->lru_prev = e;
+    else
+        d->lru_tail = e;
+    if (at)
+        at->lru_next = e;
     else
         d->lru_head = e;
-    d->lru_tail = e;
 }
 
 static void dset_remove(dset_t* d, dval_t* e) {
@@ -561,19 +574,12 @@ static int dset_grow(dset_t* d) {
 }
 
 /* Expire distinct values older than window_start, observe `val`, enforce the
- * max_distinct cap (evict oldest), return the resulting distinct count. */
+ * max_distinct cap (evict the oldest), return the resulting distinct count.
+ * The list is kept in last-seen order, so expiry stops at the first value
+ * still in the window instead of walking every value per event. */
 static uint32_t dset_observe(
     dset_t* d, const char* val, double ts, double window_start, uint32_t max_distinct, corr_stats_t* stats) {
-    /* Expire stale entries.  Recency (LRU) order is NOT timestamp order (a
-     * repeated value refreshes ts and moves to MRU), so scan the whole list and
-     * drop every entry whose ts is out of window ("drop k where
-     * ts < window_start").  Bounded by max_distinct. */
-    dval_t* e = d->lru_head;
-    while (e) {
-        dval_t* nx = e->lru_next;
-        if (e->ts < window_start) dset_remove(d, e);
-        e = nx;
-    }
+    while (d->lru_head != NULL && d->lru_head->ts < window_start) dset_remove(d, d->lru_head);
 
     if (d->buckets == NULL && dset_init(d) != 0) {
         if (stats) CS_INC(stats, oom_dropped);
@@ -583,13 +589,17 @@ static uint32_t dset_observe(
     uint64_t h = corr_hash(val, len);
     dval_t* hit = dset_find(d, val, len, h);
     if (hit) {
-        hit->ts = ts;
-        dset_unlink_lru(d, hit);
-        dset_push_mru(d, hit);
+        /* last seen: an event older than the value's last sighting does not
+         * make it expire sooner */
+        if (ts > hit->ts) {
+            hit->ts = ts;
+            dset_unlink_lru(d, hit);
+            dset_insert_by_ts(d, hit);
+        }
         return d->count;
     }
     if (d->count >= max_distinct) {
-        /* Cap hit: evict the oldest distinct value, admit the new one. */
+        /* Cap hit: evict the value seen longest ago, admit the new one. */
         if (d->lru_head) {
             dset_remove(d, d->lru_head);
             if (stats) CS_INC(stats, distinct_evicted);
@@ -612,7 +622,7 @@ static uint32_t dset_observe(
     uint32_t b = (uint32_t)(h & (d->n_buckets - 1));
     ne->hnext = d->buckets[b];
     d->buckets[b] = ne;
-    dset_push_mru(d, ne);
+    dset_insert_by_ts(d, ne);
     d->count++;
     d->bytes += sizeof(*ne) + sval_bytes(&ne->val);
     return d->count;
@@ -1156,11 +1166,27 @@ static int cmp_threshold(int64_t observed, corr_op_t op, int64_t n) {
     return observed >= n;
 }
 
+static inline double dabs(double x) {
+    return x < 0.0 ? -x : x;
+}
+
+static void ev_sum_add(group_t* g, double v) {
+    const double t = g->ev_sum + v;
+    if (dabs(g->ev_sum) >= dabs(v))
+        g->ev_sum_c += (g->ev_sum - t) + v;
+    else
+        g->ev_sum_c += (v - t) + g->ev_sum;
+    g->ev_sum = t;
+    g->ev_sum_ops++;
+}
+
 static void ev_prune(group_t* g, double window_start) {
     while (g->ev_len > 0 && g->ev_ts[g->ev_head] < window_start) {
+        if (g->ev_val != NULL) ev_sum_add(g, -g->ev_val[g->ev_head]);
         g->ev_head = (g->ev_head + 1) % g->ev_cap;
         g->ev_len--;
     }
+    if (g->ev_len == 0) g->ev_sum = g->ev_sum_c = 0.0, g->ev_sum_ops = 0;
 }
 
 /* Move the ring to nc slots, oldest entry first. The value ring comes along
@@ -1283,6 +1309,8 @@ static int ev_push_val(group_t* g, double now, double val, double window_start, 
     if (!ev_make_room(g, 1, stats)) return 0;
     if (g->ev_len == g->ev_cap) {
         double oldest = g->ev_ts[g->ev_head];
+        ev_sum_add(g, -g->ev_val[g->ev_head]);
+        ev_sum_add(g, val);
         g->ev_ts[g->ev_head] = now; /* overwrite oldest */
         g->ev_val[g->ev_head] = val;
         g->ev_head = (g->ev_head + 1) % g->ev_cap;
@@ -1295,16 +1323,35 @@ static int ev_push_val(group_t* g, double now, double val, double window_start, 
         g->ev_ts[tail] = now;
         g->ev_val[tail] = val;
         g->ev_len++;
+        ev_sum_add(g, val);
     }
     ev_prune(g, window_start);
     return 1;
 }
 
-/* Sum or average of the live ring; value_avg never fires on an empty window. */
-static int sum_avg_fires(const corr_rule_t* r, const group_t* g, int is_avg, double* out_agg) {
-    double sum = 0.0;
+/* Sum or average of the live ring; value_avg never fires on an empty window.
+ * The running sum is read in O(1); it is recounted from the ring after
+ * 4 ring lengths of updates, or when it is not finite. */
+static int sum_avg_fires(const corr_rule_t* r, group_t* g, int is_avg, double* out_agg) {
     uint32_t n = g->ev_val != NULL ? g->ev_len : 0;
-    for (uint32_t i = 0; i < n; i++) sum += g->ev_val[(g->ev_head + i) % g->ev_cap];
+    double sum = g->ev_sum + g->ev_sum_c;
+    if (n > 0 && (g->ev_sum_ops > 4u * g->ev_cap + 64u || !isfinite(sum))) {
+        double c = 0.0;
+        sum = 0.0;
+        for (uint32_t i = 0; i < n; i++) {
+            const double v = g->ev_val[(g->ev_head + i) % g->ev_cap], t = sum + v;
+            if (dabs(sum) >= dabs(v))
+                c += (sum - t) + v;
+            else
+                c += (v - t) + sum;
+            sum = t;
+        }
+        g->ev_sum = sum;
+        g->ev_sum_c = c;
+        g->ev_sum_ops = 0;
+        sum += c;
+    }
+    if (n == 0) sum = 0.0;
     if (is_avg) {
         if (n == 0) {
             *out_agg = 0.0;
@@ -1346,6 +1393,43 @@ static int cmp_dbl_asc(const void* a, const void* b) {
     return (da > db) - (da < db);
 }
 
+/* Put the k-th smallest of a[0..n) at a[k] (introselect): quickselect with a
+ * median-of-three pivot, O(n) on average. Values are sender-controlled, so
+ * past 2*log2(n) partitions the rest of the range is sorted, which bounds
+ * the worst case at O(n log n). The values are finite (sg_to_f64). */
+static void dbl_select(double* a, uint32_t n, uint32_t k) {
+    if (n < 2 || k >= n) return;
+    size_t lo = 0, hi = (size_t)n - 1;
+    unsigned depth = 2;
+    for (uint32_t m = n; m > 1; m >>= 1) depth += 2;
+    while (hi > lo) {
+        if (depth-- == 0) {
+            qsort(a + lo, hi - lo + 1, sizeof(double), cmp_dbl_asc);
+            return;
+        }
+        const size_t mid = lo + (hi - lo) / 2;
+        double t;
+        if (a[mid] < a[lo]) t = a[mid], a[mid] = a[lo], a[lo] = t;
+        if (a[hi] < a[lo]) t = a[hi], a[hi] = a[lo], a[lo] = t;
+        if (a[hi] < a[mid]) t = a[hi], a[hi] = a[mid], a[mid] = t;
+        const double pivot = a[mid];
+        size_t i = lo, j = hi;
+        for (;;) {
+            while (a[i] < pivot) i++;
+            while (a[j] > pivot) j--;
+            if (i >= j) break;
+            t = a[i], a[i] = a[j], a[j] = t;
+            i++;
+            j--;
+        }
+        /* [lo..j] <= pivot <= [j+1..hi] */
+        if (k <= j)
+            hi = j;
+        else
+            lo = j + 1;
+    }
+}
+
 /* Exact P_k from the live ring (nearest-rank). Remote partials do not apply: a
  * remote percentile merge needs a t-digest, which is a later transport path.
  * Empty window never fires. */
@@ -1374,12 +1458,12 @@ static int eval_value_percentile(const corr_rule_t* r,
     if (p > 100) p = 100;
     uint32_t n = g->ev_len;
     for (uint32_t i = 0; i < n; i++) scratch[i] = g->ev_val[(g->ev_head + i) % g->ev_cap];
-    qsort(scratch, n, sizeof(double), cmp_dbl_asc);
     /* nearest-rank: idx = ceil(p/100 * n) - 1 */
     uint32_t idx = (uint32_t)(((uint64_t)p * n + 99u) / 100u);
     if (idx == 0) idx = 1;
     idx -= 1;
     if (idx >= n) idx = n - 1;
+    dbl_select(scratch, n, idx);
     *out_agg = scratch[idx];
     return cond_satisfied_f(r->cond_op, *out_agg, (double)r->cond_count);
 }

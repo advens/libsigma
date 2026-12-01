@@ -40,6 +40,19 @@ is called out explicitly.
   length, a two-way search finishes the field (about 0.2 ms on the same
   input). A field that does not reach the budget keeps the SIMD scan and
   its speed.
+- The aggregations no longer walk their whole window per event, under the
+  correlation lock. value_sum and value_avg keep a compensated running sum
+  (recounted after a few ring lengths of updates), percentile and median
+  select the rank instead of sorting, and value_count keeps its distinct
+  values in last-seen order so expiry stops at the first live one. At the
+  default caps (4096 values, 10000 distinct) the per-event cost drops from
+  about 4 us to 0.14 us (sum, avg), 134 us to 8 us (percentile) and 20 us
+  to 0.2 us (value_count).
+- A value_count value seen again with an older event time keeps its newest
+  sighting instead of moving back, so it does not leave the window early.
+- value_sum and value_avg add with compensation: a window of decimal
+  values whose exact sum is whole reports that whole number, where the
+  plain sum could land just under it and truncate one lower.
 
 ## [4.4.1] - 2026-11-30
 
