@@ -200,6 +200,14 @@ Append a trailing `u32` = CRC32C (Castagnoli, reflected polynomial `0x82F63B78`)
 computed over the whole file `[0 .. total_size-4)`. This is the same CRC the
 loader recomputes (`sigma_crc32c` in `sigma_simd.h`). A mismatch is rejected.
 
+The CRC detects a damaged or truncated file. It does not show who wrote
+the file: anyone who can replace an artifact can write a matching CRC, and
+the loader then accepts it. A host that loads artifacts from a place
+others can write checks a signature first: it reads the file once,
+verifies the bytes, and passes those same bytes to `sigma_db_load_buffer`
+(and the correlation JSON to `corr_artifact_parse`, which has no checksum
+at all), so a file swapped after the check is never loaded.
+
 ## Loader validation (what your output must satisfy)
 
 The loader rejects (`SIGMA_ERR_RANGE` etc.) any artifact where: a section runs

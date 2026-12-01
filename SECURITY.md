@@ -32,6 +32,10 @@ tags do not get backports.
 - The `.sigmac` loader fails closed on bad magic, version, size, CRC32C, or any
   out-of-range offset or index. A crash, over-read, or over-write on hostile
   input is a security bug.
+- The CRC32C in a `.sigmac` is for corruption, not for authenticity: a
+  replaced artifact with a valid CRC and structure is loaded. Checking who
+  produced an artifact is the host's job, before it calls the loader (see
+  "CRC32C" in `src/docs/SIGMAC_FORMAT.md`).
 - The correlation engine is bounded on every axis (group count, distinct-set
   size, per-group event ring, time). Unbounded growth driven by
   adversary-controlled cardinality is a security bug.
