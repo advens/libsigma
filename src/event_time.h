@@ -23,12 +23,16 @@ extern "C" {
  * only to infer the year of an RFC3164 stamp (no year on the wire).
  *
  * Accepted forms (leading/trailing whitespace ignored):
- *   numeric epoch          1723472400 / 1723472400.123
+ *   numeric epoch          1723472400 / 1723472400.123  (seconds, digits
+ *                          and an optional fraction, before 2101)
  *   ISO-8601 / RFC5424     2026-08-20T12:34:56[.frac][Z|+HH:MM|+HHMM]
  *                          2026-08-20 12:34:56  (space instead of T)
  *   RFC3164                Aug 20 12:34:56[.frac]  (year inferred)
  *   nginx $time_local/CLF  20/Aug/2026:12:34:56 +0200
  *   nginx error_log        2026/08/20 12:34:56
+ *
+ * Dates are accepted from 1970 (an epoch from 1973) to the end of 2100.
+ * A millisecond epoch is out of that range and refused.
  *
  * Returns 1 and writes *out on success, else 0.
  */

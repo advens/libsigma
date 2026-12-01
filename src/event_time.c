@@ -10,6 +10,9 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* 2101-01-01T00:00:00Z: the first instant civil_ok refuses. */
+#define EVENT_TIME_EPOCH_MAX 4133980800.0
+
 static int days_from_civil(int y, int m, int d) {
     y -= (m <= 2);
     int era = (y >= 0 ? y : y - 399) / 400;
@@ -98,13 +101,23 @@ int event_time_parse(const char* s, size_t len, time_t ref_wall, double* out) {
     while (n > 0 && (b[n - 1] == ' ' || b[n - 1] == '\t')) b[--n] = '\0';
     if (n < 1) return 0;
 
-    /* numeric epoch */
+    /* numeric epoch: digits, an optional fraction, and the same range as the
+     * civil forms (before 2101-01-01T00:00:00Z). No sign, exponent, hex or
+     * inf: strtod would take them. */
     if (isdigit((unsigned char)b[0]) && n >= 9 && n <= 18 && b[4] != '-' && b[4] != '/' && b[2] != '/') {
-        char* end = NULL;
-        double v = strtod(b, &end);
-        if (end != b && (*end == '\0' || *end == ' ') && v > 100000000.0) {
-            *out = v;
-            return 1;
+        size_t k = 0;
+        while (k < n && isdigit((unsigned char)b[k])) k++;
+        if (k < n && b[k] == '.') {
+            k++;
+            while (k < n && isdigit((unsigned char)b[k])) k++;
+        }
+        if (k == n || b[k] == ' ') {
+            double v = strtod(b, NULL);
+            if (v > 100000000.0 && v < EVENT_TIME_EPOCH_MAX) {
+                *out = v;
+                return 1;
+            }
+            return 0;
         }
     }
 
