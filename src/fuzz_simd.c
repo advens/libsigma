@@ -120,6 +120,78 @@ static void fuzz_memmem(long iters) {
     }
 }
 
+/* --- property 3: two-way == naive leftmost search, cs and ci ------------ */
+static const char* naive_find(const char* h, size_t hl, const char* n, size_t nl, int ci) {
+    if (nl == 0) return h;
+    for (size_t i = 0; i + nl <= hl; i++) {
+        size_t j = 0;
+        while (j < nl && (ci ? sigma__lc(h[i + j]) == sigma__lc(n[j]) : h[i + j] == n[j])) j++;
+        if (j == nl) return h + i;
+    }
+    return NULL;
+}
+
+static void fuzz_twoway(long iters) {
+    /* Small and periodic alphabets: the inputs where the factorization and
+     * the period shift matter, and where a first-byte scan is quadratic. */
+    static const char* alphabets[] = {"ab", "aA", "abc", "aaab", "abcAB C\\/.-1"};
+    char hay[512], ndl[64];
+    for (long it = 0; it < iters; it++) {
+        const char* al = alphabets[xrange(5)];
+        const size_t an = strlen(al);
+        size_t hlen = xrange(sizeof(hay) + 1);
+        size_t nlen = 1 + xrange(sizeof(ndl));
+        for (size_t i = 0; i < hlen; i++) hay[i] = al[xrange((uint32_t)an)];
+        if (xrange(3) == 0 && nlen > 1) {
+            /* a periodic needle: a short block repeated */
+            size_t blk = 1 + xrange(4);
+            for (size_t i = 0; i < nlen; i++) ndl[i] = (i < blk) ? al[xrange((uint32_t)an)] : ndl[i - blk];
+        } else {
+            for (size_t i = 0; i < nlen; i++) ndl[i] = al[xrange((uint32_t)an)];
+        }
+        if (nlen <= hlen && xrange(2) == 0) memcpy(hay + xrange((uint32_t)(hlen - nlen + 1)), ndl, nlen);
+        const int ci = (int)xrange(2);
+        const char* want = naive_find(hay, hlen, ndl, nlen, ci);
+        const char* got = sigma__twoway(hay, hlen, ndl, nlen, ci);
+        const char* api = ci ? sigma_memmem_ci(hay, hlen, ndl, nlen) : want;
+        if (got != want || api != want) {
+            g_fail++;
+            fprintf(stderr,
+                    "[FAIL] twoway divergence @iter %ld: naive=%ld twoway=%ld api=%ld (hlen=%zu nlen=%zu ci=%d)\n", it,
+                    want ? (long)(want - hay) : -1, got ? (long)(got - hay) : -1, api ? (long)(api - hay) : -1, hlen,
+                    nlen, ci);
+            if (g_fail > 8) return;
+        }
+    }
+}
+
+/* --- property 4: the API hands over to two-way past the verify budget ---- */
+static void fuzz_budget(void) {
+    /* 4 KiB of 'a' and a needle of 'a' around one 'b': every position is a
+     * candidate, the budget runs out early, and the plant at every offset
+     * (before and after the hand-over) must still be the leftmost hit. */
+    static char hay[4096];
+    char ndl[41];
+    memset(ndl, 'a', sizeof(ndl));
+    ndl[20] = 'b';
+    for (size_t at = 0; at + sizeof(ndl) <= sizeof(hay); at += 7) {
+        memset(hay, 'a', sizeof(hay));
+        memcpy(hay + at, ndl, sizeof(ndl));
+        if (at & 1) hay[at + 20] = 'B';
+        const char* got = sigma_memmem_ci(hay, sizeof(hay), ndl, sizeof(ndl));
+        if (got != hay + at) {
+            g_fail++;
+            fprintf(stderr, "[FAIL] budget hand-over: plant at %zu, found %ld\\n", at, got ? (long)(got - hay) : -1);
+            if (g_fail > 8) return;
+        }
+    }
+    memset(hay, 'a', sizeof(hay));
+    if (sigma_memmem_ci(hay, sizeof(hay), ndl, sizeof(ndl)) != NULL) {
+        g_fail++;
+        fprintf(stderr, "[FAIL] budget hand-over: a hit with no plant\\n");
+    }
+}
+
 /* teddy_confirm collects confirmed needle indices into this bitset. */
 static void mark_cb(void* ctx, uint32_t needle_index) {
     ((unsigned char*)ctx)[needle_index] = 1;
@@ -186,10 +258,13 @@ int main(int argc, char** argv) {
     printf("libsigma SIMD differential fuzz on %s (seed=0x%llx)\n", ARCH, (unsigned long long)g_rng);
 
     fuzz_memmem(mem_iters);
+    fuzz_twoway(mem_iters / 4);
+    fuzz_budget();
     fuzz_teddy(teddy_iters);
 
     if (g_fail == 0)
-        printf("PASSED: memmem_ci (%ld iters) + teddy (%ld iters) SIMD == scalar\n", mem_iters, teddy_iters);
+        printf("PASSED: memmem_ci (%ld iters) + two-way (%ld iters) + teddy (%ld iters) SIMD == scalar\n", mem_iters,
+               mem_iters / 4, teddy_iters);
     else
         printf("FAILED: %d SIMD/scalar divergence(s)\n", g_fail);
     return g_fail ? 1 : 0;

@@ -646,6 +646,26 @@ static void run_battery(const sigma_db_t* db, const char* tag) {
         CHECK(!fires(ev, &e, 902, NULL), "R902 lte: 444 not <= 443");
     }
 
+    /* R920 / R921: the needle at the end of 8 KiB of 'a', past the verify
+     * budget, so the two-way search finds it. */
+    {
+        static char big[8192 + 1];
+        static const char ndl[] = "aaaaaaaaaaaaaaaaaaaaBaaaaaaaaaaaaaaaaaaaa";
+        const size_t nl = sizeof(ndl) - 1;
+        memset(big, 'a', 8192);
+        big[8192] = '\0';
+        kv_t kv[] = {{"message", big}};
+        event_t e = {kv, 1};
+        CHECK(!fires(ev, &e, 920, NULL), "R920 repeated bytes, no needle: no fire");
+        CHECK(!fires(ev, &e, 921, NULL), "R921 repeated bytes, no needle: no fire");
+        memcpy(big + 8192 - nl, ndl, nl);
+        CHECK(fires(ev, &e, 920, NULL), "R920 case-sensitive needle at the end fires");
+        CHECK(fires(ev, &e, 921, NULL), "R921 case-insensitive needle at the end fires");
+        big[8192 - nl + 20] = 'b';
+        CHECK(!fires(ev, &e, 920, NULL), "R920 case-sensitive: 'b' is not 'B'");
+        CHECK(fires(ev, &e, 921, NULL), "R921 case-insensitive: 'b' is 'B'");
+    }
+
     /* R903: case-sensitive equality (SIGMA_PF_CASE) */
     {
         kv_t kv[] = {{"process.name", "MiMiKatz"}};
@@ -866,6 +886,18 @@ static void build_rules(tb_t* t) {
         uint32_t ps = t->db.n_preds;
         tb_pred_str(t, "process.name", SIGMA_OP_EQ, "MiMiKatz", 0, SIGMA_PF_CASE);
         tb_rule(t, 903, tb_sel(t, ps), 1, 0, 0, SIGMA_VERDICT_ALERT, 3, 30);
+    }
+
+    /* R920 / R921: a 41-byte |contains, case-sensitive and not, for the
+     * search worst case (a field of repeated bytes). */
+    {
+        static const char ndl[] = "aaaaaaaaaaaaaaaaaaaaBaaaaaaaaaaaaaaaaaaaa";
+        uint32_t ps = t->db.n_preds;
+        tb_pred_str(t, "message", SIGMA_OP_CONTAINS, ndl, 0, SIGMA_PF_CASE);
+        tb_rule(t, 920, tb_sel(t, ps), 1, 0, 0, SIGMA_VERDICT_ALERT, 1, 10);
+        ps = t->db.n_preds;
+        tb_pred_str(t, "message", SIGMA_OP_CONTAINS, ndl, 0, 0);
+        tb_rule(t, 921, tb_sel(t, ps), 1, 0, 0, SIGMA_VERDICT_ALERT, 1, 10);
     }
 
     /* R904: per-predicate NEGATE on a value op (Sigma field|...|not idiom).
