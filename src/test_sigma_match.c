@@ -489,6 +489,23 @@ static void run_battery(const sigma_db_t* db, const char* tag) {
         event_t e = {kv, 1};
         CHECK(!fires(ev, &e, 600, NULL), "R600 non-IP value must not match CIDR");
     }
+    /* The forms logs write: mapped v6, a port, brackets. */
+    {
+        static const char* in[] = {"::ffff:10.1.2.3", "::FFFF:10.1.2.3",       "::ffff:a01:203",
+                                   "10.1.2.3:443",    "[::ffff:10.1.2.3]:443", "[10.1.2.3]"};
+        for (size_t i = 0; i < sizeof(in) / sizeof(in[0]); i++) {
+            kv_t kv[] = {{"source.ip", in[i]}};
+            event_t e = {kv, 1};
+            CHECK(fires(ev, &e, 600, NULL), "R600 a written form of 10.1.2.3 is in 10.0.0.0/8");
+        }
+        static const char* out[] = {"::ffff:192.168.1.1", "::10.1.2.3",     "10.1.2.3:443:1", "10.1.2.3]",
+                                    "[10.1.2.3",          "[10.1.2.3]x443", "10.1.2.3%eth0"};
+        for (size_t i = 0; i < sizeof(out) / sizeof(out[0]); i++) {
+            kv_t kv[] = {{"source.ip", out[i]}};
+            event_t e = {kv, 1};
+            CHECK(!fires(ev, &e, 600, NULL), "R600 not 10.0.0.0/8, or not an address");
+        }
+    }
 
     /* R601: IPv6 CIDR 2001:db8::/32 */
     {
@@ -500,6 +517,17 @@ static void run_battery(const sigma_db_t* db, const char* tag) {
         kv_t kv[] = {{"source.ip", "2001:dead::1"}};
         event_t e = {kv, 1};
         CHECK(!fires(ev, &e, 601, NULL), "R601 v6 outside 2001:db8::/32");
+    }
+    {
+        static const char* in[] = {"[2001:db8::1]", "[2001:db8::1]:443", "2001:db8::1%eth0", "[2001:db8::1%25eth0]:22"};
+        for (size_t i = 0; i < sizeof(in) / sizeof(in[0]); i++) {
+            kv_t kv[] = {{"source.ip", in[i]}};
+            event_t e = {kv, 1};
+            CHECK(fires(ev, &e, 601, NULL), "R601 a written form of 2001:db8::1 is in 2001:db8::/32");
+        }
+        kv_t kv[] = {{"source.ip", "10.1.2.3"}};
+        event_t e = {kv, 1};
+        CHECK(!fires(ev, &e, 601, NULL), "R601 a v4 value is not in a v6 network");
     }
 
     /* R700: regex |re Invoke-[A-Za-z]+ (case-insensitive) */
