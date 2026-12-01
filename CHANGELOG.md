@@ -10,6 +10,12 @@ is called out explicitly.
 
 ## [Unreleased]
 
+## [4.4.2] - 2026-12-01
+
+PATCH: fixes and bounded costs in the matcher and the correlator. The C ABI,
+the SONAME (`libsigma.so.4`), the `.sigmac` format, and the contrib wire are
+unchanged.
+
 ### Fixed
 
 - A late event no longer makes its group look idle. A group's last
@@ -373,7 +379,8 @@ First tagged release.
   the contribution codec; ASan/UBSan and TSan gates.
 - Normative on-disk format specification, `src/docs/SIGMAC_FORMAT.md`.
 
-[Unreleased]: https://github.com/advens/libsigma/compare/4.4.1...HEAD
+[Unreleased]: https://github.com/advens/libsigma/compare/4.4.2...HEAD
+[4.4.2]: https://github.com/advens/libsigma/releases/tag/4.4.2
 [4.4.1]: https://github.com/advens/libsigma/releases/tag/4.4.1
 [4.4.0]: https://github.com/advens/libsigma/releases/tag/4.4.0
 [4.3.0]: https://github.com/advens/libsigma/releases/tag/4.3.0
