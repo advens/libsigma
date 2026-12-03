@@ -20,6 +20,10 @@ static corr_artifact_t* parse_str(const char* json, struct corr_artifact_view* v
     return corr_artifact_parse(json, strlen(json), view);
 }
 
+static const char* field_ip(void* ctx, const char* name) {
+    return strcmp(name, "source.ip") == 0 ? (const char*)ctx : NULL;
+}
+
 static void check(int cond, const char* msg) {
     if (cond) {
         g_pass++;
@@ -213,6 +217,53 @@ int main(void) {
         check(corr_artifact_parse(body, 0, &view) == NULL && view.n == 0, "corr json len 0 rejected");
         check(corr_artifact_parse(NULL, 10, &view) == NULL, "corr json NULL rejected");
         check(corr_artifact_parse(body, (size_t)INT_MAX + 1, &view) == NULL, "corr json len > INT_MAX rejected");
+    }
+
+    /* A reload that renumbers the rule set keeps the state of a correlation
+     * whose base rules keep their names. */
+    {
+        struct corr_artifact_view v1, v2, v3;
+        const char* j1 =
+            "{\"version\":1,\"correlations\":[{\"id\":\"ec\",\"type\":\"event_count\",\"base_rule_ids\":[3],"
+            "\"base_rule_names\":[\"login_failed\"],\"group_by\":[\"source.ip\"],\"timespan_s\":300,"
+            "\"condition\":{\"op\":\"gte\",\"count\":2}}]}";
+        const char* j2 =
+            "{\"version\":1,\"correlations\":[{\"id\":\"ec\",\"type\":\"event_count\",\"base_rule_ids\":[7],"
+            "\"base_rule_names\":[\"login_failed\"],\"group_by\":[\"source.ip\"],\"timespan_s\":300,"
+            "\"condition\":{\"op\":\"gte\",\"count\":2}}]}";
+        const char* j3 =
+            "{\"version\":1,\"correlations\":[{\"id\":\"ec\",\"type\":\"event_count\",\"base_rule_ids\":[7],"
+            "\"base_rule_names\":[\"login_failed\",\"extra\"],\"group_by\":[\"source.ip\"],\"timespan_s\":300,"
+            "\"condition\":{\"op\":\"gte\",\"count\":2}}]}";
+        corr_artifact_t* a1 = parse_str(j1, &v1);
+        corr_artifact_t* a2 = parse_str(j2, &v2);
+        corr_artifact_t* a3 = parse_str(j3, &v3);
+        check(a1 && a2 && a3 && v1.n == 1 && v2.n == 1 && v3.n == 1, "corr json with base_rule_names loads");
+        if (a1 && a2 && a3) {
+            corr_engine_t* e1 = corr_engine_new(v1.rules, v1.n, corr_caps_default());
+            corr_engine_t* e2 = corr_engine_new(v2.rules, v2.n, corr_caps_default());
+            corr_engine_t* e3 = corr_engine_new(v3.rules, v3.n, corr_caps_default());
+            const char* ip = "10.0.0.1";
+            const char* scratch[8 * CORR_MAX_GROUP_FIELDS];
+            corr_fire_t fires[4];
+            const uint32_t old_rid[] = {3}, new_rid[] = {7};
+            check(corr_on_event(e1, old_rid, 1, field_ip, (void*)ip, 100.0, fires, 4, scratch,
+                                8 * CORR_MAX_GROUP_FIELDS) == 0,
+                  "renumbered reload: first event under threshold");
+            check(corr_artifact_adopt(e3, a3, e1, a1) == 0,
+                  "renumbered reload: a name list of the wrong length compares ids");
+            check(corr_engine_adopt(e2, e1) == 0, "renumbered reload: adopt by id moves nothing");
+            check(corr_artifact_adopt(e2, a2, e1, a1) == 1, "renumbered reload: adopt by name moves the window");
+            check(corr_on_event(e2, new_rid, 1, field_ip, (void*)ip, 101.0, fires, 4, scratch,
+                                8 * CORR_MAX_GROUP_FIELDS) == 1,
+                  "renumbered reload: the second event fires");
+            corr_engine_free(e1);
+            corr_engine_free(e2);
+            corr_engine_free(e3);
+        }
+        corr_artifact_free(a1);
+        corr_artifact_free(a2);
+        corr_artifact_free(a3);
     }
 
     printf("\nwire/version: %d passed, %d failed\n", g_pass, g_fail);

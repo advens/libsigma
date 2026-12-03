@@ -83,6 +83,15 @@ corr_artifact_t* corr_artifact_load_file(const char* path, struct corr_artifact_
 
 void corr_artifact_free(corr_artifact_t* a);
 
+/* corr_engine_adopt_named for engines built from the rule arrays of dst_art
+ * and src_art: base rules are compared by their base_rule_names, so a
+ * correlation keeps its state across a reload that renumbered the rules.
+ * A correlation without a complete name list is compared by rule id. */
+size_t corr_artifact_adopt(corr_engine_t* dst,
+                           const corr_artifact_t* dst_art,
+                           corr_engine_t* src,
+                           const corr_artifact_t* src_art);
+
 #ifdef __cplusplus
 }
 #endif

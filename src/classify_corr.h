@@ -344,6 +344,25 @@ void corr_engine_memory_stats(const corr_engine_t* e, uint64_t* bytes, uint64_t*
  * state moved. */
 size_t corr_engine_adopt(corr_engine_t* dst, corr_engine_t* src);
 
+/* Names the base rules of r, parallel to r->base_rule_ids, or returns NULL
+ * when it has no complete list for r. */
+typedef const char* const* (*corr_base_names_fn)(void* ctx, const corr_rule_t* r);
+
+/* corr_engine_adopt, with base rules compared by name where both engines
+ * name them. A rule id is a position in a compiled rule set, so adding or
+ * removing any rule renumbers the rest. A correlation whose base rules keep
+ * their names and order moves, and the rule ids its groups hold are
+ * rewritten to dst's numbering. Where either side returns NULL, base rules
+ * are compared by id, as in corr_engine_adopt. Either callback may be NULL.
+ * corr_artifact_adopt (corr_format.h) supplies the names of a loaded
+ * rules.corr.json. */
+size_t corr_engine_adopt_named(corr_engine_t* dst,
+                               corr_base_names_fn dst_names,
+                               void* dst_ctx,
+                               corr_engine_t* src,
+                               corr_base_names_fn src_names,
+                               void* src_ctx);
+
 /* Event times refused or replaced for being non-finite, and clamped for being
  * ahead of or behind the clock. Any pointer may be NULL. */
 void corr_engine_clock_stats(const corr_engine_t* e, uint64_t* nonfinite, uint64_t* ahead, uint64_t* behind);
