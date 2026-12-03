@@ -10,6 +10,11 @@ is called out explicitly.
 
 ## [Unreleased]
 
+## [4.5.0] - 2026-12-03
+
+MINOR: additive C ABI. The SONAME (`libsigma.so.4`), the `.sigmac` format,
+and the contrib wire are unchanged.
+
 ### Added
 
 - `corr_engine_adopt_named` and `corr_artifact_adopt` compare a
@@ -390,7 +395,8 @@ First tagged release.
   the contribution codec; ASan/UBSan and TSan gates.
 - Normative on-disk format specification, `src/docs/SIGMAC_FORMAT.md`.
 
-[Unreleased]: https://github.com/advens/libsigma/compare/4.4.2...HEAD
+[Unreleased]: https://github.com/advens/libsigma/compare/4.5.0...HEAD
+[4.5.0]: https://github.com/advens/libsigma/releases/tag/4.5.0
 [4.4.2]: https://github.com/advens/libsigma/releases/tag/4.4.2
 [4.4.1]: https://github.com/advens/libsigma/releases/tag/4.4.1
 [4.4.0]: https://github.com/advens/libsigma/releases/tag/4.4.0
