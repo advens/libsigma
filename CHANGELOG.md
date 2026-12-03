@@ -10,6 +10,17 @@ is called out explicitly.
 
 ## [Unreleased]
 
+### Added
+
+- `corr_engine_adopt_named` and `corr_artifact_adopt` compare a
+  correlation's base rules by name. A rule id is a position in the
+  compiled rule set, so adding or removing any rule renumbers the others,
+  and `corr_engine_adopt` then kept no state at all. A correlation whose
+  base rules keep their names and order now keeps its groups, and the rule
+  ids its temporal groups hold are rewritten to the new numbering.
+  `corr_artifact_parse` keeps `base_rule_names` when the list matches
+  `base_rule_ids` one for one.
+
 ## [4.4.2] - 2026-12-01
 
 PATCH: fixes and bounded costs in the matcher and the correlator. The C ABI,

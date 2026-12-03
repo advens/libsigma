@@ -1897,14 +1897,35 @@ static int names_eq(const char* const* a, const char* const* b, size_t n) {
     return 1;
 }
 
+/* Local index of rid among r's base rules, or -1. */
+static long base_index(const corr_rule_t* r, uint32_t rid) {
+    for (size_t i = 0; i < r->n_base_rule_ids; i++)
+        if (r->base_rule_ids[i] == rid) return (long)i;
+    return -1;
+}
+
+/* The base rules of a and b, and their required order. Named on both sides
+ * (an, bn parallel to base_rule_ids), they match by name, so a renumbered
+ * rule set still matches; otherwise by rule id. */
+static int bases_same(const corr_rule_t* a, const char* const* an, const corr_rule_t* b, const char* const* bn) {
+    if (an == NULL || bn == NULL)
+        return rids_eq(a->base_rule_ids, a->n_base_rule_ids, b->base_rule_ids, b->n_base_rule_ids) &&
+               rids_eq(a->ordered_rule_ids, a->n_ordered_rule_ids, b->ordered_rule_ids, b->n_ordered_rule_ids);
+    if (a->n_base_rule_ids != b->n_base_rule_ids || !names_eq(an, bn, a->n_base_rule_ids)) return 0;
+    if (a->n_ordered_rule_ids != b->n_ordered_rule_ids) return 0;
+    for (size_t i = 0; i < a->n_ordered_rule_ids; i++) {
+        const long ia = base_index(a, a->ordered_rule_ids[i]);
+        if (ia < 0 || ia != base_index(b, b->ordered_rule_ids[i])) return 0;
+    }
+    return 1;
+}
+
 /* The parts of a rule that its stored groups depend on. */
-static int rule_same_state(const corr_rule_t* a, const corr_rule_t* b) {
+static int rule_same_state(const corr_rule_t* a, const char* const* an, const corr_rule_t* b, const char* const* bn) {
     if (!str_eq(a->id, b->id) || a->type != b->type || a->timespan_s != b->timespan_s ||
         a->beacon_n_buckets != b->beacon_n_buckets || !str_eq(a->value_field, b->value_field))
         return 0;
-    if (!rids_eq(a->base_rule_ids, a->n_base_rule_ids, b->base_rule_ids, b->n_base_rule_ids) ||
-        !rids_eq(a->ordered_rule_ids, a->n_ordered_rule_ids, b->ordered_rule_ids, b->n_ordered_rule_ids))
-        return 0;
+    if (!bases_same(a, an, b, bn)) return 0;
     if (a->n_group_by != b->n_group_by || !names_eq(a->group_by, b->group_by, a->n_group_by)) return 0;
     if (a->n_alias_group_by != b->n_alias_group_by) return 0;
     for (size_t i = 0; i < a->n_alias_group_by; i++)
@@ -1945,7 +1966,31 @@ static void cstate_swap_groups(corr_engine_t* de, corr_state_t* d, corr_engine_t
     mem_charge(se, s, db);
 }
 
-size_t corr_engine_adopt(corr_engine_t* dst, corr_engine_t* src) {
+/* st's groups came from a state whose rule was old, with the same base rules
+ * at the same positions. Rewrite the rule ids they hold to st's numbering. */
+static void cstate_renumber(corr_state_t* st, const corr_rule_t* old) {
+    const corr_rule_t* r = st->rule;
+    if (rids_eq(r->base_rule_ids, r->n_base_rule_ids, old->base_rule_ids, old->n_base_rule_ids)) return;
+    for (uint32_t b = 0; b < st->n_buckets; b++) {
+        for (group_t* g = st->buckets[b]; g != NULL; g = g->hnext) {
+            for (uint32_t k = 0; g->seen != NULL && k < g->n_seen; k++) {
+                const long i = base_index(old, g->seen->rid[k]);
+                if (i >= 0) g->seen->rid[k] = r->base_rule_ids[i];
+            }
+            for (uint32_t k = 0; g->wm != NULL && k < g->wm_n; k++) {
+                const long i = base_index(old, g->wm[k].rid);
+                if (i >= 0) g->wm[k].rid = r->base_rule_ids[i];
+            }
+        }
+    }
+}
+
+size_t corr_engine_adopt_named(corr_engine_t* dst,
+                               corr_base_names_fn dst_names,
+                               void* dst_ctx,
+                               corr_engine_t* src,
+                               corr_base_names_fn src_names,
+                               void* src_ctx) {
     if (dst == NULL || src == NULL || dst == src || !caps_eq(&dst->caps, &src->caps)) return 0;
     if (dst->n_states == 0 || src->n_states == 0) return 0;
     uint8_t* taken = calloc(src->n_states, 1);
@@ -1953,10 +1998,14 @@ size_t corr_engine_adopt(corr_engine_t* dst, corr_engine_t* src) {
     size_t moved = 0;
     for (size_t i = 0; i < dst->n_states; i++) {
         corr_state_t* d = &dst->states[i];
+        const char* const* dn = dst_names ? dst_names(dst_ctx, d->rule) : NULL;
         for (size_t j = 0; j < src->n_states; j++) {
             corr_state_t* s = &src->states[j];
-            if (taken[j] || !rule_same_state(d->rule, s->rule)) continue;
+            if (taken[j]) continue;
+            const char* const* sn = (dn != NULL && src_names) ? src_names(src_ctx, s->rule) : NULL;
+            if (!rule_same_state(d->rule, dn, s->rule, sn)) continue;
             cstate_swap_groups(dst, d, src, s);
+            cstate_renumber(d, s->rule);
             taken[j] = 1;
             moved++;
             break;
@@ -1968,6 +2017,10 @@ size_t corr_engine_adopt(corr_engine_t* dst, corr_engine_t* src) {
         dst->sweep_seen = 1;
     }
     return moved;
+}
+
+size_t corr_engine_adopt(corr_engine_t* dst, corr_engine_t* src) {
+    return corr_engine_adopt_named(dst, NULL, NULL, src, NULL, NULL);
 }
 
 void corr_engine_memory_stats(const corr_engine_t* e, uint64_t* bytes, uint64_t* evicted) {

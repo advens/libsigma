@@ -53,6 +53,9 @@ typedef struct {
 struct corr_artifact {
     corr_rule_t* rules; /* the rule array (also tracked in arena for free) */
     size_t n_rules;
+    /* base_names[i]: the base_rule_names of rules[i], parallel to its
+     * base_rule_ids, or NULL when the artifact gave no complete list. */
+    const char** const* base_names;
     arena_t arena;
 };
 
@@ -199,6 +202,34 @@ static const char** parse_str_array(
     return out;
 }
 
+/* The base_rule_names of c, parallel to the n_ids base rule ids parse_u32_array
+ * kept. NULL when absent, not all non-empty strings, or when a dropped or
+ * truncated id would leave a name beside the wrong id. Tracked in the arena. */
+static const char** parse_base_names(arena_t* a, struct json_object* c, size_t n_ids) {
+    struct json_object *names = NULL, *ids = NULL;
+    if (n_ids == 0 || !json_object_object_get_ex(c, "base_rule_names", &names) ||
+        !json_object_is_type(names, json_type_array) || !json_object_object_get_ex(c, "base_rule_ids", &ids) ||
+        !json_object_is_type(ids, json_type_array))
+        return NULL;
+    if ((size_t)json_object_array_length(names) != n_ids || (size_t)json_object_array_length(ids) != n_ids) return NULL;
+    const char** out = malloc(n_ids * sizeof(char*));
+    if (!out) return NULL;
+    for (size_t i = 0; i < n_ids; i++) {
+        struct json_object* el = json_object_array_get_idx(names, i);
+        const char* s = json_object_is_type(el, json_type_string) ? json_object_get_string(el) : NULL;
+        out[i] = (s != NULL && *s != '\0') ? arena_strdup(a, s) : NULL;
+        if (out[i] == NULL) {
+            free(out);
+            return NULL;
+        }
+    }
+    if (arena_track(a, (void*)out) != 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
 /* SEP #198: parse "condition_rpn" (postfix boolean over base-rule LOCAL indices)
  * into a corr_ctok_t[]. Tokens: {"k":"sel","r":<idx>} | {"k":"and"|"or"|"not"}.
  * Every sel.r must be < n_base (and < 64, the seen_mask width). Any malformed
@@ -248,8 +279,10 @@ static corr_ctok_t* parse_cond_rpn(arena_t* a, struct json_object* arr, size_t n
 /* ----------------------------------------------------------------------------
  * The parse.
  * -------------------------------------------------------------------------- */
-static int parse_one(arena_t* a, struct json_object* c, corr_rule_t* out, corr_load_stats_t* ls) {
+static int parse_one(
+    arena_t* a, struct json_object* c, corr_rule_t* out, const char*** out_names, corr_load_stats_t* ls) {
     memset(out, 0, sizeof(*out));
+    *out_names = NULL;
     out->type = parse_type(jstr(c, "type"));
     out->id = arena_strdup(a, jstr(c, "id"));
     out->title = arena_strdup(a, jstr(c, "title"));
@@ -259,6 +292,7 @@ static int parse_one(arena_t* a, struct json_object* c, corr_rule_t* out, corr_l
     size_t n;
     out->base_rule_ids = parse_u32_array(a, c, "base_rule_ids", &n, ls);
     out->n_base_rule_ids = n;
+    *out_names = parse_base_names(a, c, n);
     out->ordered_rule_ids = parse_u32_array(a, c, "ordered_rule_ids", &n, ls);
     out->n_ordered_rule_ids = n;
     out->group_by = parse_str_array(a, c, "group_by", &n, ls);
@@ -417,11 +451,15 @@ corr_artifact_t* corr_artifact_parse(const char* json, size_t len, struct corr_a
     size_t n = arr ? json_object_array_length(arr) : 0;
     if (n > 0) {
         a->rules = calloc(n, sizeof(corr_rule_t));
-        if (!a->rules) {
+        const char*** names = calloc(n, sizeof(*names));
+        if (!a->rules || !names) {
+            free(a->rules);
+            free(names);
             free(a);
             json_object_put(root);
             return NULL;
         }
+        a->base_names = (const char** const*)names;
         for (size_t i = 0; i < n; i++) {
             struct json_object* c = json_object_array_get_idx(arr, i);
             if (!json_object_is_type(c, json_type_object)) {
@@ -429,9 +467,11 @@ corr_artifact_t* corr_artifact_parse(const char* json, size_t len, struct corr_a
                 continue;
             }
             corr_rule_t r;
-            if (parse_one(&a->arena, c, &r, &ls) == 0)
+            const char** rn;
+            if (parse_one(&a->arena, c, &r, &rn, &ls) == 0) {
+                names[a->n_rules] = rn;
                 a->rules[a->n_rules++] = r;
-            else
+            } else
                 ls.rules_rejected++;
             /* a failed parse_one is skipped (tolerant loader);
              * any strings it already arena-tracked are freed at artifact free. */
@@ -483,5 +523,20 @@ void corr_artifact_free(corr_artifact_t* a) {
     for (size_t i = 0; i < a->arena.n; i++) free(a->arena.ptrs[i]);
     free(a->arena.ptrs);
     free(a->rules);
+    free((void*)a->base_names);
     free(a);
+}
+
+/* The base rule names of r when r is one of a's rules. */
+static const char* const* artifact_base_names(void* ctx, const corr_rule_t* r) {
+    const corr_artifact_t* a = ctx;
+    if (a == NULL || a->base_names == NULL || r < a->rules || r >= a->rules + a->n_rules) return NULL;
+    return (const char* const*)a->base_names[r - a->rules];
+}
+
+size_t corr_artifact_adopt(corr_engine_t* dst,
+                           const corr_artifact_t* dst_art,
+                           corr_engine_t* src,
+                           const corr_artifact_t* src_art) {
+    return corr_engine_adopt_named(dst, artifact_base_names, (void*)dst_art, src, artifact_base_names, (void*)src_art);
 }

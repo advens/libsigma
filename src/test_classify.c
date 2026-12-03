@@ -1757,6 +1757,70 @@ static void test_engine_adopt(void) {
     corr_engine_free(h);
 }
 
+/* A base rule list named for corr_engine_adopt_named: ctx is the list. */
+static const char* const* names_ctx(void* ctx, const corr_rule_t* r) {
+    (void)r;
+    return (const char* const*)ctx;
+}
+
+static void test_engine_adopt_named(void) {
+    static const char* NAMES_ABC[] = {"rule_a", "rule_b", "rule_c"};
+    static const char* NAMES_ABD[] = {"rule_a", "rule_b", "rule_d"};
+    static const uint32_t RENUM[] = {11, 12, 13};
+    const uint32_t r1[] = {1}, r3[] = {3}, r12[] = {12};
+
+    /* A temporal group has seen rules 1 and 3, then a reload renumbers the
+     * rule set: the same rules are now 11, 12, 13. */
+    corr_rule_t r = mk_temporal();
+    corr_engine_t* a = corr_engine_new(&r, 1, corr_caps_default());
+    feed(a, "203.0.113.9", NULL, r1, 1, 100.0, NULL);
+    feed(a, "203.0.113.9", NULL, r3, 1, 101.0, NULL);
+    corr_rule_t rn = mk_temporal();
+    rn.base_rule_ids = RENUM;
+    corr_engine_t* b = corr_engine_new(&rn, 1, corr_caps_default());
+    CHECK(corr_engine_adopt(b, a) == 0, "adopt by id: a renumbered correlation does not move");
+    CHECK(corr_engine_adopt_named(b, names_ctx, (void*)NAMES_ABC, a, NULL, NULL) == 0,
+          "adopt named: one side without names compares ids");
+    CHECK(corr_engine_adopt_named(b, names_ctx, (void*)NAMES_ABC, a, names_ctx, (void*)NAMES_ABD) == 0,
+          "adopt named: a renamed base rule does not move");
+    CHECK(corr_engine_adopt_named(b, names_ctx, (void*)NAMES_ABC, a, names_ctx, (void*)NAMES_ABC) == 1,
+          "adopt named: same names in the same order move");
+    CHECK(feed(b, "203.0.113.9", NULL, r12, 1, 102.0, NULL) == 1,
+          "adopt named: the seen rules follow the new numbering and the group fires");
+    corr_engine_free(a);
+    corr_engine_free(b);
+
+    /* temporal_ordered: step 1 done before the reload, step 2 after it. */
+    static const char* NAMES_XY[] = {"step_x", "step_y"};
+    static const uint32_t RENUM2[] = {21, 22};
+    const uint32_t r22[] = {22};
+    corr_rule_t o = mk_temporal_ordered();
+    corr_engine_t* c = corr_engine_new(&o, 1, corr_caps_default());
+    feed(c, "203.0.113.9", NULL, r1, 1, 100.0, NULL);
+    corr_rule_t on = mk_temporal_ordered();
+    on.base_rule_ids = RENUM2;
+    on.ordered_rule_ids = RENUM2;
+    corr_engine_t* d = corr_engine_new(&on, 1, corr_caps_default());
+    CHECK(corr_engine_adopt_named(d, names_ctx, (void*)NAMES_XY, c, names_ctx, (void*)NAMES_XY) == 1,
+          "adopt named: a renumbered ordered chain moves");
+    CHECK(feed(d, "203.0.113.9", NULL, r22, 1, 101.0, NULL) == 1, "adopt named: the chain completes after the reload");
+    corr_engine_free(c);
+    corr_engine_free(d);
+
+    /* A reversed order is another chain, even with the same names. */
+    static const uint32_t REV[] = {22, 21};
+    corr_rule_t orv = mk_temporal_ordered();
+    orv.base_rule_ids = RENUM2;
+    orv.ordered_rule_ids = REV;
+    corr_engine_t* e = corr_engine_new(&o, 1, corr_caps_default());
+    corr_engine_t* f = corr_engine_new(&orv, 1, corr_caps_default());
+    feed(e, "203.0.113.9", NULL, r1, 1, 100.0, NULL);
+    CHECK(corr_engine_adopt_named(f, names_ctx, (void*)NAMES_XY, e, names_ctx, (void*)NAMES_XY) == 0,
+          "adopt named: a changed step order does not move");
+    corr_engine_free(e);
+    corr_engine_free(f);
+}
+
 static void test_memory_budget(void) {
     uint64_t b0, b, ev;
     corr_rule_t r = mk_event_count(); /* >= 10 in 300 s, by ip + user */
@@ -1893,6 +1957,7 @@ int main(void) {
     test_long_values();
     test_memory_budget();
     test_engine_adopt();
+    test_engine_adopt_named();
     test_rule_group_fields();
     test_evict_by_progress();
     test_receive_clock();
