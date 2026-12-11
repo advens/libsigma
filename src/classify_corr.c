@@ -388,6 +388,10 @@ struct group {
     struct ord_run {
         double anchor, last;
     }* ord;
+    /* temporal_ordered under a watermark: a scratch copy of ord the buffered
+     * hits are replayed on, so a complete sequence fires without waiting for a
+     * later event of the group. Allocated with the watermark buffer. */
+    struct ord_run* ord_tmp;
 
     double last_update;
     double fired_until; /* re-fire suppression deadline */
@@ -660,6 +664,7 @@ static void group_free(group_t* g) {
     free(g->ev_val); /* NULL unless this was a value_sum/avg group */
     free(g->bbuckets); /* NULL unless this was a bucketed-beaconing group */
     free(g->ord); /* NULL unless this was a temporal_ordered group */
+    free(g->ord_tmp);
     free(g->seen);
     free(g->wm);
     dset_free(&g->distinct);
@@ -704,6 +709,7 @@ static size_t group_bytes(const corr_rule_t* r, const group_t* g) {
     b += (size_t)g->bb_cap * sizeof(beacon_bucket_t);
     if (g->seen) b += sizeof(*g->seen);
     if (g->ord) b += sizeof(*g->ord) * (ord_steps(r) - 1);
+    if (g->ord_tmp) b += sizeof(*g->ord_tmp) * (ord_steps(r) - 1);
     if (g->wm) b += sizeof(*g->wm) * CORR_WM_CAP;
     if (g->distinct.buckets) b += g->distinct.n_buckets * sizeof(*g->distinct.buckets) + g->distinct.bytes;
     return b;
@@ -1752,27 +1758,18 @@ static int eval_temporal(const corr_rule_t* r,
  * Steps are tried in order, so one event carrying several steps advances
  * through all of them. Returns 1 on a complete sequence and clears every run. */
 #define ORD_EMPTY (-HUGE_VAL)
-static int eval_temporal_ordered(const corr_rule_t* r,
-                                 group_t* g,
-                                 const uint32_t* hit_rids,
-                                 size_t n_hit,
-                                 double now,
-                                 double window_start,
-                                 int event_time,
-                                 corr_stats_t* stats) {
+/* One step of the NFA on the n-1 runs in ord. */
+static int ord_advance(const corr_rule_t* r,
+                       struct ord_run* ord,
+                       size_t n,
+                       const uint32_t* hit_rids,
+                       size_t n_hit,
+                       double now,
+                       double window_start,
+                       int event_time) {
     const uint32_t* order = (r->ordered_rule_ids && r->n_ordered_rule_ids) ? r->ordered_rule_ids : r->base_rule_ids;
-    size_t n = ord_steps(r);
-    if (n == 0) return 0;
-    if (n > 1 && g->ord == NULL) {
-        g->ord = malloc(sizeof(*g->ord) * (n - 1));
-        if (g->ord == NULL) {
-            if (stats) CS_INC(stats, oom_dropped);
-            return 0;
-        }
-        for (size_t k = 0; k + 1 < n; k++) g->ord[k].anchor = ORD_EMPTY;
-    }
     for (size_t k = 0; k + 1 < n; k++)
-        if (g->ord[k].anchor < window_start) g->ord[k].anchor = ORD_EMPTY;
+        if (ord[k].anchor < window_start) ord[k].anchor = ORD_EMPTY;
     for (size_t k = 0; k < n; k++) {
         int in_hit = 0;
         for (size_t i = 0; i < n_hit; i++)
@@ -1785,21 +1782,47 @@ static int eval_temporal_ordered(const corr_rule_t* r,
         if (k == 0) {
             anchor = now;
         } else {
-            const struct ord_run* prev = &g->ord[k - 1];
+            const struct ord_run* prev = &ord[k - 1];
             if (prev->anchor == ORD_EMPTY || (event_time && now < prev->last)) continue;
             anchor = prev->anchor;
         }
         if (k + 1 == n) {
-            for (size_t m = 0; m + 1 < n; m++) g->ord[m].anchor = ORD_EMPTY;
+            for (size_t m = 0; m + 1 < n; m++) ord[m].anchor = ORD_EMPTY;
             return 1;
         }
-        struct ord_run* cur = &g->ord[k];
+        struct ord_run* cur = &ord[k];
         if (cur->anchor == ORD_EMPTY || anchor > cur->anchor || (anchor == cur->anchor && now < cur->last)) {
             cur->anchor = anchor;
             cur->last = now;
         }
     }
     return 0;
+}
+
+static int ord_alloc(group_t* g, size_t n, corr_stats_t* stats) {
+    if (n > 1 && g->ord == NULL) {
+        g->ord = malloc(sizeof(*g->ord) * (n - 1));
+        if (g->ord == NULL) {
+            if (stats) CS_INC(stats, oom_dropped);
+            return 0;
+        }
+        for (size_t k = 0; k + 1 < n; k++) g->ord[k].anchor = ORD_EMPTY;
+    }
+    return 1;
+}
+
+static int eval_temporal_ordered(const corr_rule_t* r,
+                                 group_t* g,
+                                 const uint32_t* hit_rids,
+                                 size_t n_hit,
+                                 double now,
+                                 double window_start,
+                                 int event_time,
+                                 corr_stats_t* stats) {
+    size_t n = ord_steps(r);
+    if (n == 0) return 0;
+    if (!ord_alloc(g, n, stats)) return 0;
+    return ord_advance(r, g->ord, n, hit_rids, n_hit, now, window_start, event_time);
 }
 
 static void wm_insert(group_t* g, double ts, uint32_t rid, corr_stats_t* stats) {
@@ -1827,8 +1850,14 @@ static void wm_insert(group_t* g, double ts, uint32_t rid, corr_stats_t* stats) 
     if (ts > g->wm_max_ts) g->wm_max_ts = ts;
 }
 
-/* Buffer out-of-order temporal_ordered hits and replay in event-time order
- * once the high-water mark (max event ts) minus slack has passed them. */
+/* Buffer temporal_ordered hits for watermark_s of event-time slack so a hit
+ * that arrives late is still ordered before the ones it precedes. The runs in
+ * g->ord hold the hits older than the high-water mark minus the slack; the
+ * buffer holds the newer ones. Each hit replays the buffer, in event-time
+ * order, on a copy of the runs: a sequence complete in event time fires at
+ * once instead of waiting for a later hit of the same group to push the
+ * buffer out, which never comes for a group that goes quiet. A fire clears
+ * the runs and the buffer, as eval_temporal_ordered does. */
 static int eval_temporal_ordered_wm(const corr_rule_t* r,
                                     group_t* g,
                                     const uint32_t* hit_rids,
@@ -1842,6 +1871,14 @@ static int eval_temporal_ordered_wm(const corr_rule_t* r,
         if (stats) CS_INC(stats, watermark_late);
         return eval_temporal_ordered(r, g, hit_rids, n_hit, now, window_start, 1, stats);
     }
+    size_t n = ord_steps(r);
+    if (n == 0) return 0;
+    if (n == 1) return eval_temporal_ordered(r, g, hit_rids, n_hit, now, window_start, 1, stats);
+    if (!ord_alloc(g, n, stats)) return 0;
+    if (g->ord_tmp == NULL && (g->ord_tmp = malloc(sizeof(*g->ord_tmp) * (n - 1))) == NULL) {
+        if (stats) CS_INC(stats, oom_dropped);
+        return 0;
+    }
     for (size_t i = 0; i < n_hit; i++) wm_insert(g, now, hit_rids[i], stats);
     if (now > g->wm_max_ts) g->wm_max_ts = now;
     double cutoff = g->wm_max_ts - watermark_s;
@@ -1850,13 +1887,26 @@ static int eval_temporal_ordered_wm(const corr_rule_t* r,
     for (uint32_t i = 0; i < g->wm_n; i++) {
         if (g->wm[i].ts <= cutoff) {
             uint32_t one = g->wm[i].rid;
-            if (eval_temporal_ordered(r, g, &one, 1, g->wm[i].ts, window_start, 1, stats)) fired = 1;
+            if (ord_advance(r, g->ord, n, &one, 1, g->wm[i].ts, window_start, 1)) fired = 1;
         } else {
             g->wm[w++] = g->wm[i];
         }
     }
     g->wm_n = w;
-    return fired;
+    if (fired) {
+        g->wm_n = 0;
+        return 1;
+    }
+    memcpy(g->ord_tmp, g->ord, sizeof(*g->ord) * (n - 1));
+    for (uint32_t i = 0; i < g->wm_n; i++) {
+        uint32_t one = g->wm[i].rid;
+        if (ord_advance(r, g->ord_tmp, n, &one, 1, g->wm[i].ts, window_start, 1)) {
+            for (size_t m = 0; m + 1 < n; m++) g->ord[m].anchor = ORD_EMPTY;
+            g->wm_n = 0;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* ============================================================================
