@@ -1270,20 +1270,34 @@ static void test_watermark_reorder(void) {
     caps.watermark_s = 2.0;
     corr_engine_t* e = corr_engine_new(&r, 1, caps);
     CHECK(e != NULL, "watermark: engine");
-    /* B (rid 2) at event-time 101 arrives first; A (rid 1) at 100 arrives later.
-     * Without watermark, greedy event-time mode rejects A as fabrication.
-     * With 2s slack, both sit until high-water 101, cutoff 99, both flush in
-     * order 100 then 101 once a later event at 103 raises the mark... actually
-     * after inserting A, max is 101, cutoff 99, both 100 and 101 <= 99? No.
-     * After A (now=100), max stays 101, cutoff=99, 100>99 so A stays, B stays.
-     * Need an event at >= 103 to flush. Use a third hit of rid 1 at 103. */
+    /* B (rid 2) at event-time 101 arrives first; A (rid 1) at 100 arrives
+     * 1s late, inside the 2s slack. Without the watermark, greedy event-time
+     * mode would reject A as fabrication. With it, A is ordered before B and
+     * the sequence fires as A arrives. */
     CHECK(feed(e, "10.0.0.1", NULL, BASE_12 + 1, 1, 101.0, NULL) == 0, "watermark: B first, buffered, no fire");
-    CHECK(feed(e, "10.0.0.1", NULL, BASE_12, 1, 100.0, NULL) == 0, "watermark: A late, buffered, no fire yet");
     corr_fire_t f;
     memset(&f, 0, sizeof(f));
-    /* a later event raises high water so cutoff passes 101 */
-    int nf = feed(e, "10.0.0.1", NULL, BASE_12, 1, 104.0, &f);
-    CHECK(nf == 1, "watermark: A then B replayed in event-time order fires");
+    CHECK(feed(e, "10.0.0.1", NULL, BASE_12, 1, 100.0, &f) == 1, "watermark: late A completes A then B, fires");
+    CHECK(feed(e, "10.0.0.1", NULL, BASE_12, 1, 104.0, NULL) == 0, "watermark: a later A alone does not fire again");
+    corr_engine_free(e);
+}
+
+/* A group that goes quiet after its last step must still fire: the last
+ * step is not held until a later event of the same group pushes it out. */
+static void test_watermark_sparse_group(void) {
+    corr_rule_t r = mk_temporal_ordered();
+    corr_caps_t caps = corr_caps_default();
+    caps.event_time_ordering = 1;
+    caps.watermark_s = 2.0;
+    corr_engine_t* e = corr_engine_new(&r, 1, caps);
+    CHECK(e != NULL, "watermark sparse: engine");
+    CHECK(feed(e, "10.0.0.2", NULL, BASE_12, 1, 100.0, NULL) == 0, "watermark sparse: A alone, no fire");
+    CHECK(feed(e, "10.0.0.3", NULL, BASE_12 + 1, 1, 150.0, NULL) == 0, "watermark sparse: B of another group");
+    corr_fire_t f;
+    memset(&f, 0, sizeof(f));
+    CHECK(feed(e, "10.0.0.2", NULL, BASE_12 + 1, 1, 160.0, &f) == 1, "watermark sparse: B after A fires at once");
+    CHECK(feed(e, "10.0.0.4", NULL, BASE_12 + 1, 1, 170.0, NULL) == 0, "watermark sparse: B with no A, no fire");
+    CHECK(feed(e, "10.0.0.4", NULL, BASE_12, 1, 171.0, NULL) == 0, "watermark sparse: A after B, no fire");
     corr_engine_free(e);
 }
 
@@ -1938,6 +1952,7 @@ int main(void) {
     test_contrib_ages();
     test_apply_skip_and_owner();
     test_watermark_reorder();
+    test_watermark_sparse_group();
     test_temporal_condition();
     test_temporal();
     test_temporal_ordered();

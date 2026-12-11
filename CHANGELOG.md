@@ -10,6 +10,17 @@ is called out explicitly.
 
 ## [Unreleased]
 
+### Fixed
+
+- A `temporal_ordered` correlation under a watermark (event-time ordering
+  with `watermark_s` above zero, as mmsigma sets when it reads the log
+  timestamp) held each hit until a later hit of the same group pushed the
+  high-water mark past it. A group that went quiet after its last step never
+  fired: one alert followed by one logon of the same account stayed silent.
+  Each hit now replays the buffered hits in event-time order on a copy of the
+  runs, so a complete sequence fires as its last hit arrives, and a hit that
+  arrives late inside the slack still completes the sequence it precedes.
+
 ## [4.5.0] - 2026-12-03
 
 MINOR: additive C ABI. The SONAME (`libsigma.so.4`), the `.sigmac` format,
