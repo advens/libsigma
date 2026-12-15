@@ -266,6 +266,39 @@ int main(void) {
         corr_artifact_free(a3);
     }
 
+    /* group_by_fold: parallel to group_by, "exact" or "ascii". */
+    {
+        static const char* const docs[] = {
+            "\"group_by_fold\":[\"exact\",\"ascii\"]", "",
+            "\"group_by_fold\":[\"ascii\"]",           "\"group_by_fold\":[\"exact\",\"unicode\"]",
+            "\"group_by_fold\":[\"exact\",1]",         "\"group_by_fold\":\"ascii\"",
+        };
+        static const uint32_t want_mask[] = {2u, 0u};
+        static const char* const msgs[] = {
+            "corr json group_by_fold sets the folded fields",
+            "corr json without group_by_fold keys exactly",
+            "corr json group_by_fold of the wrong length rejects the rule",
+            "corr json group_by_fold with an unknown kind rejects the rule",
+            "corr json group_by_fold with a non-string kind rejects the rule",
+            "corr json group_by_fold that is not an array rejects the rule",
+        };
+        for (size_t i = 0; i < sizeof(docs) / sizeof(docs[0]); i++) {
+            char doc[512];
+            snprintf(doc, sizeof(doc),
+                     "{\"version\":1,\"correlations\":[{\"id\":\"c1\",\"type\":\"event_count\","
+                     "\"base_rule_ids\":[10],\"group_by\":[\"source.ip\",\"user.name\"],%s%s"
+                     "\"timespan_s\":60,\"condition\":{\"op\":\"gte\",\"count\":2}}]}",
+                     docs[i], docs[i][0] ? "," : "");
+            struct corr_artifact_view view;
+            corr_artifact_t* a = parse_str(doc, &view);
+            if (i < 2)
+                check(a != NULL && view.n == 1 && view.rules[0].group_by_fold == want_mask[i], msgs[i]);
+            else
+                check(a != NULL && view.n == 0 && view.load.rules_rejected == 1, msgs[i]);
+            corr_artifact_free(a);
+        }
+    }
+
     printf("\nwire/version: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

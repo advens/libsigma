@@ -10,6 +10,29 @@ is called out explicitly.
 
 ## [Unreleased]
 
+## [5.0.0] - 2026-12-15
+
+MAJOR: the C ABI changes and the SONAME is now `libsigma.so.5`.
+`corr_rule_t` has a new field, so its size changes; rebuild every caller
+against this header. The `.sigmac` format and the contrib wire are
+unchanged.
+
+### Added
+
+- A correlation can key a group-by field without regard to ASCII case.
+  `corr_rule_t.group_by_fold` marks the fields, and `rules.corr.json`
+  carries them as `group_by_fold`, an array parallel to `group_by` of
+  `"exact"` or `"ascii"`. The engine lowercases A-Z in a marked value before
+  it keys, routes, or stores the group, so `JDOE` and `jdoe` share one
+  group; other bytes, UTF-8 included, are kept. Fire evidence keeps the
+  value as the event carried it. A rule without the key costs what it did.
+  A wrong length or an unknown kind rejects the rule.
+- `corr_rule_group_key` returns the group values the engine keys a rule's
+  groups on. A peer that routes contributions with `corr_owner_index`
+  hashes these, so every spelling of a key reaches the same owner.
+- `make bench-corr` measures the per-event cost of the correlation engine,
+  with and without folded group-by fields.
+
 ## [4.5.0] - 2026-12-03
 
 MINOR: additive C ABI. The SONAME (`libsigma.so.4`), the `.sigmac` format,
@@ -395,7 +418,8 @@ First tagged release.
   the contribution codec; ASan/UBSan and TSan gates.
 - Normative on-disk format specification, `src/docs/SIGMAC_FORMAT.md`.
 
-[Unreleased]: https://github.com/advens/libsigma/compare/4.5.0...HEAD
+[Unreleased]: https://github.com/advens/libsigma/compare/5.0.0...HEAD
+[5.0.0]: https://github.com/advens/libsigma/releases/tag/5.0.0
 [4.5.0]: https://github.com/advens/libsigma/releases/tag/4.5.0
 [4.4.2]: https://github.com/advens/libsigma/releases/tag/4.4.2
 [4.4.1]: https://github.com/advens/libsigma/releases/tag/4.4.1

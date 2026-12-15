@@ -346,6 +346,31 @@ static int parse_one(
         }
     }
 
+    /* Optional case folding per group-by field: array parallel to group_by,
+     * each "exact" or "ascii" (lowercase A-Z before keying). Absent => every
+     * field exact. Wrong length or an unknown kind rejects the rule: keying
+     * it byte for byte would split groups the rule asked to join. */
+    {
+        struct json_object* gf = NULL;
+        if (json_object_object_get_ex(c, "group_by_fold", &gf)) {
+            struct json_object* gb = NULL;
+            size_t n_gb = 0;
+            if (json_object_object_get_ex(c, "group_by", &gb) && json_object_is_type(gb, json_type_array))
+                n_gb = (size_t)json_object_array_length(gb);
+            if (!json_object_is_type(gf, json_type_array) || (size_t)json_object_array_length(gf) != n_gb) return -1;
+            uint32_t mask = 0;
+            for (size_t g = 0; g < out->n_group_by; g++) {
+                struct json_object* el = json_object_array_get_idx(gf, g);
+                const char* k = json_object_is_type(el, json_type_string) ? json_object_get_string(el) : NULL;
+                if (k != NULL && strcmp(k, "ascii") == 0)
+                    mask |= 1u << g;
+                else if (k == NULL || strcmp(k, "exact") != 0)
+                    return -1;
+            }
+            out->group_by_fold = mask;
+        }
+    }
+
     int64_t ts = 0;
     if (jint(c, "timespan_s", &ts)) {
         /* Clamp rather than truncate int64 -> int32: a huge timespan must not
