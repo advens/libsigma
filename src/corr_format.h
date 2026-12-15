@@ -12,8 +12,11 @@
  * Missing or wrong version, or a bare list, is a reject (parse returns NULL).
  * Each correlation object:
  *   id, title, type, base_rule_ids[int], base_rule_names[str], group_by[str],
- *   [alias_group_by[str[]]], timespan_s, condition{op,count,[field]},
+ *   [alias_group_by[str[]]], [group_by_fold[str]], timespan_s,
+ *   condition{op,count,[field]},
  *   [ordered_rule_ids[int]], mitre, level
+ * group_by_fold is parallel to group_by: "exact" compares the field byte for
+ * byte, "ascii" lowercases A-Z first (corr_rule_t.group_by_fold).
  *
  * Ownership: corr_artifact_t owns ALL backing storage (the corr_rule_t array +
  * every string + every id array it references).  corr_artifact_free() releases

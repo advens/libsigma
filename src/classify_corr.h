@@ -213,6 +213,13 @@ typedef struct {
     /* value_percentile only: k in P_k, 1..100. 0 => default 95. Median type
      * ignores this and uses 50. */
     int32_t value_percentile;
+    /* Group-by fields keyed without regard to ASCII case. Bit g set: the
+     * value read for group_by[g] (or its alias) has A-Z lowercased before the
+     * engine keys, routes, or stores it, so JDOE and jdoe share one group.
+     * Other bytes are kept as they are, so UTF-8 stays valid and only ASCII
+     * letters fold. Fire evidence keeps the value as the event carried it.
+     * 0: every field compares byte for byte. */
+    uint32_t group_by_fold;
 } corr_rule_t;
 
 /* Operator-tunable bounds.  Pass {0,0,0,0} to corr_caps_default() for defaults. */
@@ -332,9 +339,10 @@ void corr_engine_memory_stats(const corr_engine_t* e, uint64_t* bytes, uint64_t*
 
 /* Move src's group state into dst for every correlation of dst that src
  * also has with the same state layout: the same id, type, window, base rules
- * and their order, condition, group-by fields and aliases, value field and
- * beaconing buckets. Thresholds, titles and levels may differ, so a reload
- * that only retunes a rule keeps its open windows and its fire suppression.
+ * and their order, condition, group-by fields, aliases and case folding,
+ * value field and beaconing buckets. Thresholds, titles and levels may
+ * differ, so a reload that only retunes a rule keeps its open windows and its
+ * fire suppression.
  * A correlation that changed, or that src does not have, starts empty.
  *
  * Nothing moves unless both engines were built with the same caps. Neither
@@ -485,6 +493,17 @@ int corr_rule_hits(const corr_rule_t* r, const uint32_t* rids, size_t n_rids);
  * group_by. A peer that sends a partial for the event reads its group values
  * from these, so the owner sees the values it would have applied. */
 const char* const* corr_rule_group_fields(const corr_rule_t* r, const uint32_t* rids, size_t n_rids);
+
+/* The group key the engine builds from the n_group_by values read for r:
+ * the fields r folds (group_by_fold) with ASCII A-Z lowercased into buf, the
+ * others unchanged. out[g] points at group_vals[g] or into buf. Returns the
+ * bytes the folded values need, and fills out only when that is <= cap; a
+ * NULL value stays NULL. Returns SIZE_MAX when r has more than
+ * CORR_MAX_GROUP_FIELDS group-by fields. A peer that routes contributions
+ * with corr_owner_index hashes out, so every spelling of a key reaches the
+ * same owner. */
+size_t corr_rule_group_key(
+    const corr_rule_t* r, const char* const* group_vals, const char** out, char* buf, size_t cap);
 
 /* Parse a value_sum / value_avg / percentile / median value as the engine
  * does: a leading decimal, trailing text ignored, finite. Returns 1 and sets

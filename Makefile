@@ -25,8 +25,8 @@
 
 PREFIX     ?= /usr/local
 DESTDIR    ?=
-LIB_MAJOR  := 4
-LIB_MINOR  := 5
+LIB_MAJOR  := 5
+LIB_MINOR  := 0
 LIB_PATCH  := 0
 SONAME     := libsigma.so.$(LIB_MAJOR)
 SOFILE     := libsigma.so.$(LIB_MAJOR).$(LIB_MINOR).$(LIB_PATCH)
@@ -118,7 +118,7 @@ FUZZ_JSON_LIBS   ?= $(shell pkg-config --libs json-c 2>/dev/null || echo $(JSON_
 SIGMAC_SRC ?=
 SIGMAC_PY  ?= python3
 
-.PHONY: all test san tsan cli bench bench-simd fuzz libfuzz libfuzz-ci diffuzz diffuzz-arch diffuzz-c-arch conformance test-events test-events-san events-golden-update fuzz-events-seeds wasm wasm-deps wasm-test wasm-san wasm-dist install clean
+.PHONY: all test san tsan cli bench bench-simd bench-corr fuzz libfuzz libfuzz-ci diffuzz diffuzz-arch diffuzz-c-arch conformance test-events test-events-san events-golden-update fuzz-events-seeds wasm wasm-deps wasm-test wasm-san wasm-dist install clean
 
 all: $(BUILDDIR)/$(SHLIB) $(BUILDDIR)/libsigma.a $(BUILDDIR)/sigma_cli sigma.pc
 
@@ -182,6 +182,9 @@ $(BUILDDIR)/fuzz_simd: $(SRCDIR)/fuzz_simd.c $(wildcard $(SRCDIR)/*.h) | $(BUILD
 $(BUILDDIR)/bench_corpus: $(SRCDIR)/bench_corpus.c $(BUILDDIR)/libsigma.a $(wildcard $(SRCDIR)/*.h)
 	$(CC) $(CFLAGS) -O3 -o $@ $(SRCDIR)/bench_corpus.c $(BUILDDIR)/libsigma.a $(LIBS)
 
+$(BUILDDIR)/bench_corr: $(SRCDIR)/bench_corr.c $(BUILDDIR)/libsigma.a $(wildcard $(SRCDIR)/*.h)
+	$(CC) $(CFLAGS) -O3 -o $@ $(SRCDIR)/bench_corr.c $(BUILDDIR)/libsigma.a $(LIBS)
+
 $(BUILDDIR)/bench_sigma: $(SRCDIR)/bench_sigma.c $(BUILDDIR)/libsigma.a $(wildcard $(SRCDIR)/*.h)
 	$(CC) $(CFLAGS) -O3 -o $@ $(SRCDIR)/bench_sigma.c $(BUILDDIR)/libsigma.a $(LIBS)
 
@@ -191,6 +194,10 @@ bench: $(BUILDDIR)/bench_corpus
 
 bench-simd: $(BUILDDIR)/bench_sigma
 	$(BUILDDIR)/bench_sigma
+
+bench-corr: $(BUILDDIR)/bench_corr
+	$(BUILDDIR)/bench_corr exact
+	$(BUILDDIR)/bench_corr fold
 
 test: $(BUILDDIR)/test_sigma_match $(BUILDDIR)/fuzz_simd \
       $(BUILDDIR)/test_classify $(BUILDDIR)/test_event_time \

@@ -1924,6 +1924,104 @@ static void test_ring_growth(void) {
     }
 }
 
+/* Case-insensitive group-by: a folded field joins the spellings of one key,
+ * an exact field keeps them apart, and every path that keys a group (event,
+ * apply callback, contribution, reload) sees the same folded value. */
+static void test_group_by_fold(void) {
+    corr_fire_t f;
+    static const char* scratch[8 * CORR_MAX_GROUP_FIELDS];
+
+    /* user.name folds, source.ip stays exact. */
+    corr_rule_t r = mk_event_count();
+    r.cond_count = 3;
+    r.group_by_fold = 1u << 1;
+    corr_engine_t* e = corr_engine_new(&r, 1, corr_caps_default());
+    CHECK(feed(e, "10.0.0.1", "CORP\\JDOE", BASE_1, 1, 100.0, NULL) == 0, "fold: first spelling");
+    CHECK(feed(e, "10.0.0.1", "corp\\jdoe", BASE_1, 1, 101.0, NULL) == 0, "fold: second spelling");
+    memset(&f, 0, sizeof(f));
+    CHECK(feed(e, "10.0.0.1", "Corp\\JDoe", BASE_1, 1, 102.0, &f) == 1, "fold: three spellings fire one group");
+    CHECK(corr_engine_groups_for(e, "brute") == 1, "fold: one group for every spelling");
+    CHECK(f.group != NULL && strcmp(f.group[1], "Corp\\JDoe") == 0, "fold: evidence keeps the event's spelling");
+    CHECK(feed(e, "10.0.0.1", "JDOE\xc3\x89", BASE_1, 1, 103.0, NULL) == 0 &&
+              feed(e, "10.0.0.1", "jdoe\xc3\xa9", BASE_1, 1, 103.0, NULL) == 0 &&
+              corr_engine_groups_for(e, "brute") == 3,
+          "fold: only ASCII letters fold, UTF-8 bytes stay exact");
+    feed(e, "10.0.0.2", "JDOE", BASE_1, 1, 104.0, NULL);
+    CHECK(corr_engine_groups_for(e, "brute") == 4, "fold: an exact field still splits groups");
+
+    /* A value past the stack buffer and past the stored prefix still folds,
+     * and a change after the prefix still splits. */
+    char big1[2048], big2[2048], big3[2048];
+    memset(big1, 'Q', sizeof(big1) - 1);
+    big1[sizeof(big1) - 1] = '\0';
+    memcpy(big2, big1, sizeof(big1));
+    for (size_t i = 0; i + 1 < sizeof(big2); i += 2) big2[i] = 'q';
+    memcpy(big3, big2, sizeof(big2));
+    big3[sizeof(big3) - 2] = 'X';
+    size_t g0 = corr_engine_groups_for(e, "brute");
+    feed(e, "10.0.0.3", big1, BASE_1, 1, 105.0, NULL);
+    feed(e, "10.0.0.3", big2, BASE_1, 1, 105.0, NULL);
+    CHECK(corr_engine_groups_for(e, "brute") == g0 + 1, "fold: a long value folds on the heap path");
+    feed(e, "10.0.0.3", big3, BASE_1, 1, 105.0, NULL);
+    CHECK(corr_engine_groups_for(e, "brute") == g0 + 2, "fold: a difference past the stored prefix splits");
+    corr_engine_free(e);
+
+    /* Without the bit, the same events stay apart. */
+    corr_rule_t x = mk_event_count();
+    x.cond_count = 2;
+    e = corr_engine_new(&x, 1, corr_caps_default());
+    CHECK(feed(e, "10.0.0.1", "JDOE", BASE_1, 1, 100.0, NULL) == 0 &&
+              feed(e, "10.0.0.1", "jdoe", BASE_1, 1, 101.0, NULL) == 0 && corr_engine_groups_for(e, "brute") == 2,
+          "exact: spellings are separate groups");
+    corr_engine_free(e);
+
+    /* The apply callback and the routing helper see the folded key. */
+    e = corr_engine_new(&r, 1, corr_caps_default());
+    const corr_rule_t* er = corr_engine_rule_at(e, 0);
+    kv_t kv[] = {{"source.ip", "10.0.0.1"}, {"user.name", "JDoe"}};
+    event_t ev = {kv, 2};
+    apply_seen_t seen = {NULL};
+    corr_on_event_apply(e, BASE_1, 1, ev_field, &ev, 100.0, NULL, 0, scratch, 8, apply_record, &seen);
+    CHECK(seen.g0 != NULL && strcmp(seen.g0, "10.0.0.1") == 0, "fold: apply sees the exact field");
+    const char* in[] = {"10.0.0.1", "JDoe"};
+    const char* out[2] = {NULL, NULL};
+    char kb[16];
+    CHECK(corr_rule_group_key(er, in, out, kb, sizeof(kb)) == 5 && out[0] == in[0] && strcmp(out[1], "jdoe") == 0,
+          "key: folds the marked field into buf");
+    CHECK(corr_rule_group_key(er, in, out, kb, 4) == 5, "key: reports the size when buf is short");
+    CHECK(corr_rule_group_key(&x, in, out, NULL, 0) == 0 && out[1] == in[1], "key: no fold needs no buffer");
+    const char* in_null[] = {"10.0.0.1", NULL};
+    CHECK(corr_rule_group_key(er, in_null, out, kb, sizeof(kb)) == 0 && out[1] == NULL, "key: NULL stays NULL");
+    CHECK(corr_owner_index("brute", out, 2, 7) == corr_owner_index("brute", (const char*[]){"10.0.0.1", "jdoe"}, 2, 7),
+          "key: folded values route to one owner");
+
+    /* A partial from a peer that did not fold lands in the folded group. */
+    corr_contrib_t c;
+    memset(&c, 0, sizeof(c));
+    c.kind = CORR_CONTRIB_COUNT;
+    c.corr_id = "brute";
+    const char* cg[] = {"10.0.0.1", "JDOE"};
+    c.group_vals = cg;
+    c.n_group = 2;
+    c.ts = 101.0;
+    c.count = 1;
+    corr_fire_t fires[4];
+    corr_on_contribution(e, &c, NULL, NULL, fires, 4, scratch, 32);
+    CHECK(corr_engine_groups_for(e, "brute") == 1, "fold: a contribution joins the event's group");
+    corr_engine_free(e);
+
+    /* A reload that changes the folding starts the correlation empty. */
+    corr_engine_t* a = corr_engine_new(&r, 1, corr_caps_default());
+    feed(a, "10.0.0.1", "jdoe", BASE_1, 1, 100.0, NULL);
+    corr_engine_t* b = corr_engine_new(&x, 1, corr_caps_default());
+    CHECK(corr_engine_adopt(b, a) == 0, "adopt: a change of folding does not move");
+    corr_engine_t* d = corr_engine_new(&r, 1, corr_caps_default());
+    CHECK(corr_engine_adopt(d, a) == 1, "adopt: the same folding moves");
+    corr_engine_free(a);
+    corr_engine_free(b);
+    corr_engine_free(d);
+}
+
 int main(void) {
     test_event_count();
     test_late_event_keeps_group();
@@ -1953,6 +2051,7 @@ int main(void) {
     test_beaconing();
     test_beaconing_bucketed();
     test_group_by_aliases();
+    test_group_by_fold();
     test_ring_growth();
     test_long_values();
     test_memory_budget();

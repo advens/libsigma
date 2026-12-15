@@ -1926,7 +1926,9 @@ static int rule_same_state(const corr_rule_t* a, const char* const* an, const co
         a->beacon_n_buckets != b->beacon_n_buckets || !str_eq(a->value_field, b->value_field))
         return 0;
     if (!bases_same(a, an, b, bn)) return 0;
-    if (a->n_group_by != b->n_group_by || !names_eq(a->group_by, b->group_by, a->n_group_by)) return 0;
+    if (a->n_group_by != b->n_group_by || !names_eq(a->group_by, b->group_by, a->n_group_by) ||
+        a->group_by_fold != b->group_by_fold)
+        return 0;
     if (a->n_alias_group_by != b->n_alias_group_by) return 0;
     for (size_t i = 0; i < a->n_alias_group_by; i++)
         if (!names_eq(a->alias_group_by[i], b->alias_group_by[i], a->n_group_by)) return 0;
@@ -2108,6 +2110,22 @@ int corr_on_event(corr_engine_t* e,
                                grp_scratch_cap, NULL, NULL);
 }
 
+/* Folded group values that fit here stay on the stack; longer ones take
+ * one heap block per event. */
+#define CORR_FOLD_STACK 512
+
+/* The values r keys its groups on when it folds a field: kv filled from stk,
+ * or from a heap block left in *heap for the caller to free. NULL on OOM. */
+static const char* const* corr_fold_vals(
+    const corr_rule_t* r, const char* const* vals, const char** kv, char* stk, size_t stk_cap, char** heap) {
+    const size_t need = corr_rule_group_key(r, vals, kv, stk, stk_cap);
+    if (need <= stk_cap) return kv;
+    *heap = malloc(need);
+    if (*heap == NULL) return NULL;
+    (void)corr_rule_group_key(r, vals, kv, *heap, need);
+    return kv;
+}
+
 int corr_on_event_apply(corr_engine_t* e,
                         const uint32_t* matched_rids,
                         size_t n_rids,
@@ -2176,7 +2194,23 @@ int corr_on_event_apply(corr_engine_t* e,
                 CS_INC(&e->stats, event_skipped_missing_field);
                 continue;
             }
-            if (apply != NULL && !apply(apply_ctx, r, (const char* const*)gvals, r->n_group_by)) continue;
+            /* The key folds the fields the rule asks for; gvals keeps the event's
+             * own spelling for the fire evidence. */
+            const char* const* kvals = gvals;
+            const char* kbuf[CORR_MAX_GROUP_FIELDS];
+            char fold_stk[CORR_FOLD_STACK];
+            char* fold_heap = NULL;
+            if (r->group_by_fold != 0) {
+                kvals = corr_fold_vals(r, gvals, kbuf, fold_stk, sizeof(fold_stk), &fold_heap);
+                if (kvals == NULL) {
+                    CS_INC(&e->stats, oom_dropped);
+                    continue;
+                }
+            }
+            if (apply != NULL && !apply(apply_ctx, r, kvals, r->n_group_by)) {
+                if (fold_heap != NULL) free(fold_heap);
+                continue;
+            }
 
             /* Everything that reads or mutates THIS correlation's group map runs
              * under its per-state lock: cstate_get_or_create, the per-type
@@ -2185,7 +2219,8 @@ int corr_on_event_apply(corr_engine_t* e,
              * and runs in parallel; two workers on the same correlation serialise
              * here (correctly) but never on the line-rate match path. */
             pthread_mutex_lock(&st->lock);
-            group_t* gs = cstate_get_or_create(e, st, (const char* const*)gvals, r->n_group_by, 1u, ts);
+            group_t* gs = cstate_get_or_create(e, st, kvals, r->n_group_by, 1u, ts);
+            if (fold_heap != NULL) free(fold_heap); /* the group holds its own copy of the key */
             if (!gs) {
                 pthread_mutex_unlock(&st->lock);
                 CS_INC(&e->stats, oom_dropped);
@@ -2387,8 +2422,23 @@ int corr_on_contribution(corr_engine_t* e,
 
     double timespan = (double)r->timespan_s;
     double window_start = ts - timespan;
+    /* A peer folds before it routes, but the owner folds again: folding is
+     * idempotent, and a partial from a peer that does not fold still lands
+     * in the right group here. */
+    const char* const* kvals = gvals;
+    const char* kbuf[CORR_MAX_GROUP_FIELDS];
+    char fold_stk[CORR_FOLD_STACK];
+    char* fold_heap = NULL;
+    if (r->group_by_fold != 0) {
+        kvals = corr_fold_vals(r, gvals, kbuf, fold_stk, sizeof(fold_stk), &fold_heap);
+        if (kvals == NULL) {
+            CS_INC(&e->stats, oom_dropped);
+            return 0;
+        }
+    }
     pthread_mutex_lock(&st->lock);
-    group_t* gs = cstate_get_or_create(e, st, (const char* const*)gvals, r->n_group_by, c->count ? c->count : 1u, ts);
+    group_t* gs = cstate_get_or_create(e, st, kvals, r->n_group_by, c->count ? c->count : 1u, ts);
+    if (fold_heap != NULL) free(fold_heap); /* the group holds its own copy of the key */
     if (!gs) {
         pthread_mutex_unlock(&st->lock);
         CS_INC(&e->stats, oom_dropped);
@@ -2517,6 +2567,67 @@ int corr_contrib_kind_for(corr_type_t t) {
 const corr_rule_t* corr_engine_rule_at(const corr_engine_t* e, size_t i) {
     if (!e || i >= e->n_states) return NULL;
     return e->states[i].rule;
+}
+
+/* Lowercase the ASCII A-Z bytes of a word, eight at a time. Each byte's low
+ * seven bits plus a bias sets bit 7 when the byte is >= 'A' and again when it
+ * is > 'Z'; no sum carries into the next byte. A byte with bit 7 set (UTF-8
+ * lead or continuation) is never touched. */
+static inline uint64_t corr_fold_word(uint64_t x) {
+    const uint64_t ones = 0x0101010101010101ull;
+    const uint64_t high = ones * 0x80u;
+    const uint64_t low7 = x & ~high;
+    const uint64_t ge_a = low7 + ones * (uint64_t)(0x80 - 'A');
+    const uint64_t gt_z = low7 + ones * (uint64_t)(0x80 - 'Z' - 1);
+    return x | (((ge_a & ~gt_z & ~x) & high) >> 2);
+}
+
+/* Copy n bytes lowercasing ASCII A-Z; every other byte, UTF-8 included, is
+ * kept. Whole words, then one last word that overlaps the previous one
+ * (folding twice gives the same bytes). */
+static void corr_fold_copy(char* restrict dst, const char* restrict src, size_t n) {
+    uint64_t w;
+    if (n < 8) {
+        for (size_t i = 0; i < n; i++) {
+            const unsigned char c = (unsigned char)src[i];
+            dst[i] = (char)(c + ((unsigned char)(c - 'A') < 26u ? 32u : 0u));
+        }
+        return;
+    }
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        memcpy(&w, src + i, 8);
+        w = corr_fold_word(w);
+        memcpy(dst + i, &w, 8);
+    }
+    if (i < n) {
+        memcpy(&w, src + n - 8, 8);
+        w = corr_fold_word(w);
+        memcpy(dst + n - 8, &w, 8);
+    }
+}
+
+size_t corr_rule_group_key(
+    const corr_rule_t* r, const char* const* group_vals, const char** out, char* buf, size_t cap) {
+    if (!r || !group_vals || !out) return 0;
+    if (r->n_group_by > CORR_MAX_GROUP_FIELDS) return SIZE_MAX;
+    size_t need = 0;
+    for (size_t g = 0; g < r->n_group_by; g++) {
+        const char* v = group_vals[g];
+        if (!((r->group_by_fold >> g) & 1u) || v == NULL) {
+            out[g] = v;
+            continue;
+        }
+        const size_t n = strlen(v);
+        if (buf != NULL && need <= cap && cap - need > n) {
+            char* d = buf + need;
+            corr_fold_copy(d, v, n);
+            d[n] = '\0';
+            out[g] = d;
+        }
+        need += n + 1;
+    }
+    return need;
 }
 
 const char* const* corr_rule_group_fields(const corr_rule_t* r, const uint32_t* rids, size_t n_rids) {
