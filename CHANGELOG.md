@@ -10,6 +10,11 @@ is called out explicitly.
 
 ## [Unreleased]
 
+## [5.0.1] - 2026-12-16
+
+PATCH: bug fix only. The C ABI, the `.sigmac` format and the contrib JSON
+are unchanged.
+
 ### Fixed
 
 - A `temporal_ordered` correlation under a watermark (event-time ordering
@@ -429,7 +434,8 @@ First tagged release.
   the contribution codec; ASan/UBSan and TSan gates.
 - Normative on-disk format specification, `src/docs/SIGMAC_FORMAT.md`.
 
-[Unreleased]: https://github.com/advens/libsigma/compare/5.0.0...HEAD
+[Unreleased]: https://github.com/advens/libsigma/compare/5.0.1...HEAD
+[5.0.1]: https://github.com/advens/libsigma/releases/tag/5.0.1
 [5.0.0]: https://github.com/advens/libsigma/releases/tag/5.0.0
 [4.5.0]: https://github.com/advens/libsigma/releases/tag/4.5.0
 [4.4.2]: https://github.com/advens/libsigma/releases/tag/4.4.2
